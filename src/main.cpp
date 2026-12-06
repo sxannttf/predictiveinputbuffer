@@ -292,7 +292,9 @@ public:
         if (value == "4 / 4") setPreset(1);
         else if (value == "8 / 8") setPreset(2);
         else if (value == "16 / 8") setPreset(3);
-        else if (value == "Off") setPreset(4);
+        else if (value == "32 / 8") setPreset(4);
+        else if (value == "32 / 32") setPreset(5);
+        else if (value == "Off") setPreset(6);
         else setPreset(0);
     }
 
@@ -335,10 +337,22 @@ public:
                 log::info("[InputBuffer] Buffer -> STAGE 4: 16 Ticks All | 8 Ticks Wave (4.0f / 2.0f @ 60fps)");
                 break;
             case 4:
+                m_enabled = true;
+                m_maxTicksNormal = 32;
+                m_maxTicksWave = 8;
+                log::info("[InputBuffer] Buffer -> STAGE 5: 32 Ticks All | 8 Ticks Wave (8.0f / 2.0f @ 60fps)");
+                break;
+            case 5:
+                m_enabled = true;
+                m_maxTicksNormal = 32;
+                m_maxTicksWave = 32;
+                log::info("[InputBuffer] Buffer -> STAGE 6: 32 Ticks All | 32 Ticks Wave (8.0f @ 60fps)");
+                break;
+            case 6:
                 m_enabled = false;
                 m_maxTicksNormal = 0;
                 m_maxTicksWave = 0;
-                log::info("[InputBuffer] Buffer -> STAGE 5: OFF (100% Raw Input)");
+                log::info("[InputBuffer] Buffer -> STAGE 7: OFF (100% Raw Input)");
                 break;
         }
     }
@@ -614,8 +628,8 @@ public:
     }
 
     void cycleBuffer() {
-        static constexpr char const* presets[] = {"2 / 2", "4 / 4", "8 / 8", "16 / 8", "Off"};
-        int const nextPreset = (m_presetIndex + 1) % 5;
+        static constexpr char const* presets[] = {"2 / 2", "4 / 4", "8 / 8", "16 / 8", "32 / 8", "32 / 32", "Off"};
+        int const nextPreset = (m_presetIndex + 1) % 7;
         setPreset(nextPreset);
         Mod::get()->setSettingValue<std::string>("buffer-stage", presets[nextPreset]);
     }
@@ -757,7 +771,17 @@ public:
         int bestDelay = 0;
         int bestTicks = ticksFrame0;
 
+        // Big stages (32 ticks) can mean ~5000 simulated ticks per click: cap the
+        // search time and use the best delay found so far if it runs out.
+        auto const scanStart = std::chrono::steady_clock::now();
+        constexpr int64_t kScanBudgetUs = 4000;
+
         for (int delay = 1; delay <= maxDelayFrames; delay++) {
+            if (delay > 1 &&
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - scanStart).count() > kScanBudgetUs) {
+                break;
+            }
             int ticks = getSurvivalTicks(pl, p1, p2, isDual, delay, push, targetHorizon);
 
             if (isWave) {
