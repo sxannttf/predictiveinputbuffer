@@ -4,10 +4,10 @@
         "win": "2.2091",
         "android": "2.2091"
     },
-    "version": "v1.0.5",
+    "version": "v1.1.0",
     "id": "ai.predictivebuffer",
     "name": "Predictive Input Buffer",
-    "description": "Trajectory-based 1-2 frame press and wave release input buffer.",
+    "description": "Trajectory-based input buffer, plus an optional Wave autopilot (Rescue / Full).",
     "developers": [
         "lilWC",
         "n1tr0rmx_"
@@ -28,8 +28,73 @@
         "debug-overlay": {
             "type": "bool",
             "name": "In-game Debug Log",
-            "description": "Show delayed inputs on screen while playing.",
+            "description": "Show delayed inputs and autopilot plans on screen while playing.",
             "default": false
+        },
+        "autopilot-mode": {
+            "type": "string",
+            "name": "Wave Autopilot",
+            "description": "Off: normal input. Rescue: you play, it only takes over to avoid a crash. Full: it plays the Wave for you. Windows: F7 cycles this in-level. Wave only; disabled in platformer levels and 2-player Dual.",
+            "default": "Off",
+            "one-of": [
+                "Off",
+                "Rescue",
+                "Full"
+            ]
+        },
+        "autopilot-horizon": {
+            "type": "int",
+            "name": "Autopilot Lookahead (ticks)",
+            "description": "How far ahead the autopilot simulates. Higher sees obstacles earlier but costs more CPU. 4 ticks = 1 frame at 60 fps.",
+            "default": 48,
+            "min": 16,
+            "max": 120
+        },
+        "autopilot-replan": {
+            "type": "int",
+            "name": "Autopilot Replan Interval (ticks)",
+            "description": "How often the autopilot recomputes its plan. Lower reacts better but costs more CPU.",
+            "default": 2,
+            "min": 1,
+            "max": 30
+        },
+        "autopilot-budget-us": {
+            "type": "int",
+            "name": "Autopilot Time Budget (microseconds)",
+            "description": "Maximum time one planning search may take. If it is hit, the best plan found so far is used. Lower this if you notice stutter.",
+            "default": 2000,
+            "min": 200,
+            "max": 8000
+        },
+        "autopilot-rescue-horizon": {
+            "type": "int",
+            "name": "Rescue Safety Window (ticks)",
+            "description": "Rescue mode: your input is left alone while it stays alive for this many ticks.",
+            "default": 12,
+            "min": 4,
+            "max": 40
+        },
+        "block-submit": {
+            "type": "bool",
+            "name": "Don't Submit Assisted Completions",
+            "description": "If the buffer delayed an input or the autopilot acted during an attempt, completing the level will not save or submit it.",
+            "default": true
+        },
+        "spam-interval": {
+            "type": "int",
+            "name": "Wave Spam Guard: Interval (ticks)",
+            "description": "Inputs closer together than this count as rapid spam.",
+            "default": 8,
+            "min": 1,
+            "max": 30
+        },
+        "spam-streak": {
+            "type": "int",
+            "name": "Wave Spam Guard: Streak",
+            "description": "Rapid inputs in a row before the buffer steps aside in Wave.",
+            "default": 3,
+            "min": 2,
+            "max": 10
         }
     }
 }

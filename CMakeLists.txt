@@ -1,13 +1,19 @@
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64")
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
-project(predictivebuffer VERSION 1.0.5)
+project(predictivebuffer VERSION 1.1.0)
+
+# Single-config generators (Ninja/Make, Android): default to an optimized build.
+# Multi-config generators (Visual Studio): build with `--config Release`.
+if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
 
 add_library(${PROJECT_NAME} SHARED
     src/main.cpp
+    src/planner.hpp
 )
 
 if (NOT DEFINED ENV{GEODE_SDK})

@@ -9,14 +9,123 @@
 #ifdef GEODE_IS_WINDOWS
 #include <Windows.h>
 #endif
-#include <cstdio>
 #include <algorithm>
+#include <cstdint>
+#include <string>
 #include <vector>
+
+#include "planner.hpp"
 
 using namespace geode::prelude;
 
+// ============================================================================
+//  CONFIG (cached from mod settings; refreshed by listenForSettingChanges)
+// ============================================================================
+
 namespace {
 constexpr auto DebugLabelID = "ai.predictivebuffer/debug-log";
+
+enum class ApMode { Off = 0, Rescue = 1, Full = 2 };
+
+struct Config {
+    ApMode apMode = ApMode::Off;
+    int apHorizon = 48;        // ticks of lookahead for the planner
+    int apReplan = 2;          // ticks between replans
+    int apBudgetUs = 2000;     // wall-clock budget per planner search (microseconds)
+    int apRescueHorizon = 12;  // Rescue mode: ticks your own input must survive
+    int spamInterval = 8;      // Wave spam guard: max ticks between "rapid" inputs
+    int spamStreak = 3;        // Wave spam guard: rapid inputs in a row to bypass the buffer
+    bool blockSubmit = true;   // don't submit completions of assisted attempts
+};
+Config s_cfg;
+
+int clampInt(int64_t v, int lo, int hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return static_cast<int>(v);
+}
+
+ApMode parseApMode(std::string const& v) {
+    if (v == "Rescue") return ApMode::Rescue;
+    if (v == "Full") return ApMode::Full;
+    return ApMode::Off;
+}
+
+char const* apModeName(ApMode m) {
+    switch (m) {
+        case ApMode::Rescue: return "Rescue";
+        case ApMode::Full: return "Full";
+        default: return "Off";
+    }
+}
+
+void refreshConfig() {
+    auto mod = Mod::get();
+    s_cfg.apMode = parseApMode(mod->getSettingValue<std::string>("autopilot-mode"));
+    s_cfg.apHorizon = clampInt(mod->getSettingValue<int64_t>("autopilot-horizon"), 16, 120);
+    s_cfg.apReplan = clampInt(mod->getSettingValue<int64_t>("autopilot-replan"), 1, 30);
+    s_cfg.apBudgetUs = clampInt(mod->getSettingValue<int64_t>("autopilot-budget-us"), 200, 8000);
+    s_cfg.apRescueHorizon = clampInt(mod->getSettingValue<int64_t>("autopilot-rescue-horizon"), 4, 40);
+    s_cfg.spamInterval = clampInt(mod->getSettingValue<int64_t>("spam-interval"), 1, 30);
+    s_cfg.spamStreak = clampInt(mod->getSettingValue<int64_t>("spam-streak"), 2, 10);
+    s_cfg.blockSubmit = mod->getSettingValue<bool>("block-submit");
+}
+
+// ---- SDK-tolerant helpers -------------------------------------------------
+// These touch members whose exact names can differ between Geode SDK versions.
+// If a member does not exist, the helper compiles to a safe fallback instead of
+// breaking the build.
+
+template <class L>
+bool levelIsPlatformer(L* layer) {
+    if (!layer) return false;
+    if constexpr (requires { layer->m_level->isPlatformer(); }) {
+        if (layer->m_level && layer->m_level->isPlatformer()) return true;
+    }
+    if constexpr (requires { layer->m_levelSettings->m_platformerMode; }) {
+        if (layer->m_levelSettings && layer->m_levelSettings->m_platformerMode) return true;
+    }
+    return false;
+}
+
+template <class L>
+bool isPracticeMode(L* layer) {
+    if constexpr (requires { layer->m_isPracticeMode; }) {
+        return layer && layer->m_isPracticeMode;
+    } else {
+        (void)layer;
+        return false;
+    }
+}
+
+// Forces PlayLayer's test-mode flag while the level-complete code runs, which
+// is what stops the completion from being saved/submitted. Returns false if the
+// member doesn't exist in this SDK version.
+template <class L>
+bool setTestMode(L* layer, bool value, bool* previous) {
+    if constexpr (requires { layer->m_isTestMode = value; }) {
+        if (previous) *previous = layer->m_isTestMode;
+        layer->m_isTestMode = value;
+        return true;
+    } else {
+        (void)layer; (void)value; (void)previous;
+        return false;
+    }
+}
+
+bool overlayVisible(PlayLayer* layer) {
+    if (!layer || !layer->m_uiLayer) return false;
+    auto node = layer->m_uiLayer->getChildByID(DebugLabelID);
+    return node && node->isVisible();
+}
+
+void setOverlayText(PlayLayer* layer, std::string const& message) {
+    if (!layer || !layer->m_uiLayer) return;
+    auto node = layer->m_uiLayer->getChildByID(DebugLabelID);
+    if (node && node->isVisible()) {
+        static_cast<CCLabelBMFont*>(node)->setString(message.c_str());
+    }
+}
 
 void configureDebugOverlay(PlayLayer* layer, bool enabled) {
     if (!layer || !layer->m_uiLayer) return;
@@ -36,17 +145,7 @@ void configureDebugOverlay(PlayLayer* layer, bool enabled) {
     label->setScale(0.38f);
     ui->addChild(label, 1000);
 }
-}
-
-// ============================================================================
-//  USER SETTINGS
-// ============================================================================
-
-// True Wave Spam Guard: only bypasses the buffer if you do at least
-// SPAM_STREAK_REQUIRED consecutive inputs faster than SPAM_INTERVAL_TICKS apart.
-// This keeps isolated micro-clicks and spike/sawblade dodges 100% protected!
-constexpr int SPAM_INTERVAL_TICKS = 8;
-constexpr int SPAM_STREAK_REQUIRED = 3;
+}  // namespace
 
 // ============================================================================
 
@@ -78,6 +177,16 @@ private:
     // Streak-based Spam Guard state
     int  m_ticksSinceLastInput = 999;
     int  m_rapidInputStreak = 0;
+
+    // Wave autopilot state
+    ipb::Plan m_plan;
+    bool m_havePlan = false;
+    int  m_planAge = 0;
+    bool m_apActive = false;       // autopilot drove Wave on the previous tick
+    bool m_apOverriding = false;   // Rescue: autopilot currently overrides physical input
+    bool m_assisted = false;       // buffer delayed an input or autopilot acted this attempt
+    bool m_f6Down = false;
+    bool m_f7Down = false;
 
     PlayerObject* createTrajectoryPlayer() {
         PlayLayer* pl = PlayLayer::get();
@@ -125,10 +234,12 @@ public:
         PlayLayer* pl = PlayLayer::get();
         if (!pl) return;
 
+        quit();  // release anything left over from a previous PlayLayer
         m_simPlayer1 = createTrajectoryPlayer();
         m_simPlayer2 = createTrajectoryPlayer();
         m_simulating = false;
         m_firingBuffered = false;
+        m_assisted = false;
         resetInput();
     }
 
@@ -140,7 +251,14 @@ public:
         m_gameHolding = false;
         m_ticksSinceLastInput = 999;
         m_rapidInputStreak = 0;
+        m_havePlan = false;
+        m_planAge = 0;
+        m_apActive = false;
+        m_apOverriding = false;
     }
+
+    void clearAssist() { m_assisted = false; }
+    bool wasAssisted() const { return m_assisted; }
 
     void quit() {
         if (m_simPlayer1) {
@@ -156,6 +274,16 @@ public:
         m_waitTicks = -1;
         m_queuedOpposite = false;
         m_rapidInputStreak = 0;
+        m_havePlan = false;
+        m_apActive = false;
+        m_apOverriding = false;
+    }
+
+    // Called when the autopilot mode changes (setting or F7).
+    void onApModeChanged() {
+        m_havePlan = false;
+        m_planAge = 0;
+        log::info("[InputBuffer] Wave autopilot -> {}", apModeName(s_cfg.apMode));
     }
 
     // Cycles through the 5 F6 stages:
@@ -186,31 +314,31 @@ public:
                 m_enabled = true;
                 m_maxTicksNormal = 2;
                 m_maxTicksWave = 2;
-                printf("[InputBuffer] F6 Cycle -> STAGE 1: 2 Ticks All | 2 Ticks Wave (0.5f @ 60fps)\n");
+                log::info("[InputBuffer] Buffer -> STAGE 1: 2 Ticks All | 2 Ticks Wave (0.5f @ 60fps)");
                 break;
             case 1:
                 m_enabled = true;
                 m_maxTicksNormal = 4;
                 m_maxTicksWave = 4;
-                printf("[InputBuffer] F6 Cycle -> STAGE 2: 4 Ticks All | 4 Ticks Wave (1.0f @ 60fps)\n");
+                log::info("[InputBuffer] Buffer -> STAGE 2: 4 Ticks All | 4 Ticks Wave (1.0f @ 60fps)");
                 break;
             case 2:
                 m_enabled = true;
                 m_maxTicksNormal = 8;
                 m_maxTicksWave = 8;
-                printf("[InputBuffer] F6 Cycle -> STAGE 3: 8 Ticks All | 8 Ticks Wave (2.0f @ 60fps)\n");
+                log::info("[InputBuffer] Buffer -> STAGE 3: 8 Ticks All | 8 Ticks Wave (2.0f @ 60fps)");
                 break;
             case 3:
                 m_enabled = true;
                 m_maxTicksNormal = 16;
                 m_maxTicksWave = 8;
-                printf("[InputBuffer] F6 Cycle -> STAGE 4: 16 Ticks All | 8 Ticks Wave (4.0f / 2.0f @ 60fps)\n");
+                log::info("[InputBuffer] Buffer -> STAGE 4: 16 Ticks All | 8 Ticks Wave (4.0f / 2.0f @ 60fps)");
                 break;
             case 4:
                 m_enabled = false;
                 m_maxTicksNormal = 0;
                 m_maxTicksWave = 0;
-                printf("[InputBuffer] F6 Cycle -> STAGE 5: OFF (100%% Raw Input)\n");
+                log::info("[InputBuffer] Buffer -> STAGE 5: OFF (100% Raw Input)");
                 break;
         }
     }
@@ -325,6 +453,196 @@ public:
         return survived;
     }
 
+    // ------------------------------------------------------------------------
+    //  Wave autopilot
+    // ------------------------------------------------------------------------
+
+    // Autopilot only owns Wave. Everything else keeps using the buffer.
+    bool apApplicable(PlayLayer* pl) const {
+        if (s_cfg.apMode == ApMode::Off || !pl || !m_simPlayer1) return false;
+        PlayerObject* p1 = pl->m_player1;
+        if (!p1 || p1->m_isDead || !p1->m_isDart) return false;
+        if (levelIsPlatformer(pl)) return false;  // simulation assumes constant forward movement
+        if (pl->m_gameState.m_isDualMode && pl->m_player2) {
+            PlayerObject* p2 = pl->m_player2;
+            if (p2->m_isDead || !p2->m_isDart) return false;      // both must be Wave
+            if (pl->m_level && pl->m_level->m_twoPlayerMode) return false;  // separate controls
+        }
+        return true;
+    }
+
+    // Simulates one schedule (initial action + toggle ticks) and returns the
+    // number of ticks survived, up to `horizon`.
+    int rollout(PlayLayer* pl, PlayerObject* realP1, PlayerObject* realP2, bool isDual,
+                bool hold0, std::vector<int> const& switches, int horizon) {
+        if (!pl || !m_simPlayer1 || !realP1 || horizon <= 0) return horizon;
+
+        m_simulating = true;
+        m_simulationDead = false;
+
+        bool const dual2 = isDual && m_simPlayer2 && realP2;
+        syncSimPlayer(m_simPlayer1, realP1);
+        if (dual2) syncSimPlayer(m_simPlayer2, realP2);
+
+        auto apply = [&](bool hold) {
+            if (hold) {
+                m_simPlayer1->pushButton(PlayerButton::Jump);
+                if (dual2) m_simPlayer2->pushButton(PlayerButton::Jump);
+            } else {
+                m_simPlayer1->releaseButton(PlayerButton::Jump);
+                if (dual2) m_simPlayer2->releaseButton(PlayerButton::Jump);
+            }
+        };
+
+        float const dt = getValidDt();
+        bool hold = hold0;
+        apply(hold);
+        size_t si = 0;
+        int survived = 0;
+
+        for (int i = 0; i < horizon; i++) {
+            while (si < switches.size() && switches[si] <= i) {
+                hold = !hold;
+                apply(hold);
+                ++si;
+            }
+
+            m_simPlayer1->update(dt);
+            m_simPlayer1->updateRotation(dt);
+            if (dual2) {
+                m_simPlayer2->update(dt);
+                m_simPlayer2->updateRotation(dt);
+            }
+            if (m_simulationDead) break;
+
+            resetCollisionLog(m_simPlayer1);
+            pl->checkCollisions(m_simPlayer1, dt, false);
+            if (m_simulationDead) break;
+
+            if (dual2) {
+                resetCollisionLog(m_simPlayer2);
+                pl->checkCollisions(m_simPlayer2, dt, false);
+                if (m_simulationDead) break;
+            }
+            survived++;
+        }
+
+        m_simulating = false;
+        return survived;
+    }
+
+    void ensurePlan(PlayLayer* pl, PlayerObject* p1, PlayerObject* p2, bool isDual) {
+        if (m_havePlan && m_planAge < s_cfg.apReplan) return;
+
+        ipb::PlanConfig cfg;
+        cfg.horizon = s_cfg.apHorizon;
+        cfg.budgetUs = s_cfg.apBudgetUs;
+
+        auto roll = [&](bool h0, std::vector<int> const& sw, int horizon) {
+            return rollout(pl, p1, p2, isDual, h0, sw, horizon);
+        };
+        m_plan = ipb::findPlan(roll, m_gameHolding, cfg);
+        m_planAge = 0;
+        m_havePlan = true;
+
+        if (overlayVisible(pl)) {  // only build the string when someone can see it
+            auto msg = fmt::format("Wave Autopilot: {}\nPlan: {}/{} ticks, {} switches\n{} rollouts{}{}",
+                apModeName(s_cfg.apMode), m_plan.survival, cfg.horizon, m_plan.switches.size(),
+                m_plan.rollouts, m_plan.timedOut ? " (time budget hit)" : "",
+                m_plan.reachedHorizon ? "" : " | NO SAFE PATH FOUND");
+            setOverlayText(pl, msg);
+        }
+    }
+
+    // Returns true if the autopilot handled this tick (buffer logic is skipped).
+    bool runAutopilot(PlayLayer* pl) {
+        if (!apApplicable(pl)) {
+            if (m_apActive) {
+                // Hand control back: make the game match the real mouse state.
+                m_apActive = false;
+                m_apOverriding = false;
+                m_havePlan = false;
+                if (m_gameHolding != m_physicalHolding) m_SimFireButton(pl, m_physicalHolding);
+            }
+            return false;
+        }
+
+        PlayerObject* p1 = pl->m_player1;
+        bool const isDual = pl->m_gameState.m_isDualMode && pl->m_player2;
+        PlayerObject* p2 = isDual ? pl->m_player2 : nullptr;
+        m_apActive = true;
+
+        bool desired = m_gameHolding;
+        if (s_cfg.apMode == ApMode::Rescue) {
+            // Follow the player's own input while it is safe for a short window.
+            int const rh = s_cfg.apRescueHorizon;
+            std::vector<int> none;
+            int const surv = rollout(pl, p1, p2, isDual, m_physicalHolding, none, rh);
+            if (surv >= rh) {
+                m_apOverriding = false;
+                m_havePlan = false;
+                desired = m_physicalHolding;
+            } else {
+                ensurePlan(pl, p1, p2, isDual);
+                if (m_plan.survival > surv) {
+                    m_apOverriding = true;
+                    desired = m_plan.actionAt(m_planAge);
+                } else {
+                    m_apOverriding = false;  // no better option found: leave it to the player
+                    desired = m_physicalHolding;
+                }
+            }
+            if (m_apOverriding && desired != m_physicalHolding) m_assisted = true;
+        } else {  // Full
+            m_apOverriding = true;
+            ensurePlan(pl, p1, p2, isDual);
+            desired = m_plan.actionAt(m_planAge);
+            m_assisted = true;
+        }
+        m_planAge++;
+
+        if (desired != m_gameHolding) m_SimFireButton(pl, desired);
+        return true;
+    }
+
+    void cycleAutopilot() {
+        int const next = (static_cast<int>(s_cfg.apMode) + 1) % 3;
+        static constexpr char const* names[] = {"Off", "Rescue", "Full"};
+        s_cfg.apMode = static_cast<ApMode>(next);
+        onApModeChanged();
+        Mod::get()->setSettingValue<std::string>("autopilot-mode", names[next]);
+    }
+
+    void cycleBuffer() {
+        static constexpr char const* presets[] = {"2 / 2", "4 / 4", "8 / 8", "16 / 8", "Off"};
+        int const nextPreset = (m_presetIndex + 1) % 5;
+        setPreset(nextPreset);
+        Mod::get()->setSettingValue<std::string>("buffer-stage", presets[nextPreset]);
+    }
+
+    // F6 = buffer stage, F7 = autopilot mode. Only reacts while the game window
+    // has focus, and fires once per key press (edge detection on the down state).
+    void pollHotkeys() {
+#ifdef GEODE_IS_WINDOWS
+        bool focused = false;
+        if (HWND fg = GetForegroundWindow()) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(fg, &pid);
+            focused = pid == GetCurrentProcessId();
+        }
+        bool const f6 = focused && (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
+        bool const f7 = focused && (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+        if (f6 && !m_f6Down) cycleBuffer();
+        if (f7 && !m_f7Down) cycleAutopilot();
+        m_f6Down = f6;
+        m_f7Down = f7;
+#endif
+    }
+
+    // ------------------------------------------------------------------------
+    //  Input interception (buffer)
+    // ------------------------------------------------------------------------
+
     bool interceptInput(GJBaseGameLayer* layer, bool push, bool isPlayer1) {
         PlayLayer* pl = PlayLayer::get();
         if (!pl) return true;
@@ -334,8 +652,9 @@ public:
 
         // Keep Player 2 synced with Player 1 in 1-player Dual mode
         if (!isPlayer1) {
-            if (isDual && !isTwoPlayerControl && (m_waitTicks >= 0 || m_waitTicks == -2)) {
-                return false;
+            if (isDual && !isTwoPlayerControl) {
+                if (m_waitTicks >= 0 || m_waitTicks == -2) return false;
+                if (apApplicable(pl) && (s_cfg.apMode == ApMode::Full || m_apOverriding)) return false;
             }
             return true;
         }
@@ -345,10 +664,21 @@ public:
         if (!p1 || p1->m_isDead || (p2 && p2->m_isDead)) return true;
 
         m_physicalHolding = push;
+
+        // Wave autopilot owns the input while it is active.
+        if (apApplicable(pl)) {
+            m_waitTicks = -1;
+            m_queuedOpposite = false;
+            if (s_cfg.apMode == ApMode::Full || m_apOverriding) return false;  // swallowed
+            m_gameHolding = push;  // Rescue, not overriding: zero-latency pass-through
+            return true;
+        }
+
         if (!m_enabled) {
             m_gameHolding = push;
             return true;
         }
+
 
         // 1. NEVER touch Ship mode (or Dual with Ship)
         if (p1->m_isShip || (isDual && p2 && p2->m_isShip)) {
@@ -387,14 +717,14 @@ public:
         // 3. STREAK-BASED WAVE SPAM GUARD:
         // Only bypasses if you perform 3+ rapid inputs in a row (< 8 ticks apart).
         // Single micro-clicks and normal Wave turns around spikes/sawblades stay 100% active!
-        if (m_ticksSinceLastInput < SPAM_INTERVAL_TICKS) {
+        if (m_ticksSinceLastInput < s_cfg.spamInterval) {
             m_rapidInputStreak++;
         } else {
             m_rapidInputStreak = 0;
         }
         m_ticksSinceLastInput = 0;
 
-        if (isWave && m_rapidInputStreak >= SPAM_STREAK_REQUIRED) {
+        if (isWave && m_rapidInputStreak >= s_cfg.spamStreak) {
             m_gameHolding = push;
             return true;
         }
@@ -408,7 +738,7 @@ public:
         }
 
         m_queuedOpposite = false;
-        const char* act = push ? "PRESS" : "RELEASE";
+        char const* act = push ? "PRESS" : "RELEASE";
 
         // Full Show-Trajectory lookahead for Wave (65 ticks / 50 ticks Mini Wave)
         // so it sees spikes and sawblades 1-3 blocks ahead along the diagonal path!
@@ -447,30 +777,24 @@ public:
                     if (ticks >= targetHorizon) break;
                 }
             } else {
+                // Only delay when the delayed input survives the WHOLE horizon. A delay that
+                // merely postpones the death is not a save (the simulation also ignores orbs,
+                // pads and portals, so partial gains are too unreliable to act on).
                 if (ticks >= targetHorizon) {
                     bestDelay = delay;
                     bestTicks = ticks;
                     break;
                 }
-                if (ticks > bestTicks + 12) {
-                    bestDelay = delay;
-                    bestTicks = ticks;
-                }
             }
         }
 
         if (bestDelay > 0) {
-            printf("[InputBuffer] *** SAVED +%d TICKS (%.2f frames @ 60fps) %s! (Frame0: %d -> Delayed: %d) [Limit: %d] ***\n",
+            m_assisted = true;
+            log::info("[InputBuffer] SAVED +{} ticks ({:.2f} frames @ 60fps) {} (Frame0: {} -> Delayed: {}) [Limit: {}]",
                 bestDelay, bestDelay / 4.0f, act, ticksFrame0, bestTicks, maxDelayFrames);
-            if (pl->m_uiLayer) {
-                auto node = pl->m_uiLayer->getChildByID(DebugLabelID);
-                if (node && node->isVisible()) {
-                    auto label = static_cast<CCLabelBMFont*>(node);
-                    auto message = fmt::format("Input Buffer Debug\nSAVED +{} ticks | {}\nSurvival: {} -> {} ticks | Limit: {}",
-                        bestDelay, act, ticksFrame0, bestTicks, maxDelayFrames);
-                    label->setString(message.c_str());
-                }
-            }
+            auto message = fmt::format("Input Buffer Debug\nSAVED +{} ticks | {}\nSurvival: {} -> {} ticks | Limit: {}",
+                bestDelay, act, ticksFrame0, bestTicks, maxDelayFrames);
+            setOverlayText(pl, message);
             m_bufferedPush = push;
             m_waitTicks = bestDelay;
             return false;
@@ -484,17 +808,20 @@ public:
         PlayLayer* pl = PlayLayer::get();
         if (!pl || player != pl->m_player1) return;
 
-#ifdef GEODE_IS_WINDOWS
-        if (GetAsyncKeyState(VK_F6) & 1) {
-            static constexpr const char* presets[] = {"2 / 2", "4 / 4", "8 / 8", "16 / 8", "Off"};
-            const int nextPreset = (m_presetIndex + 1) % 5;
-            setPreset(nextPreset);
-            Mod::get()->setSettingValue<std::string>("buffer-stage", presets[nextPreset]);
-        }
-#endif
+        pollHotkeys();
 
-        if (!m_enabled || player->m_isDead ||
-            (pl->m_gameState.m_isDualMode && pl->m_player2 && pl->m_player2->m_isDead)) return;
+        if (player->m_isDead ||
+            (pl->m_gameState.m_isDualMode && pl->m_player2 && pl->m_player2->m_isDead)) {
+            m_havePlan = false;
+            m_apActive = false;
+            m_apOverriding = false;
+            return;
+        }
+
+        // Wave autopilot (Rescue/Full) takes priority over the buffer while in Wave.
+        if (runAutopilot(pl)) return;
+
+        if (!m_enabled) return;
 
         if (m_ticksSinceLastInput < 999) {
             m_ticksSinceLastInput++;
@@ -545,26 +872,40 @@ public:
 
 static TrajectoryBufferSim s_sim;
 
+template <class T>
+static void watchSetting(char const* key) {
+    listenForSettingChanges<T>(key, [](T) {
+        auto const before = s_cfg.apMode;
+        refreshConfig();
+        if (before != s_cfg.apMode) s_sim.onApModeChanged();
+    });
+}
+
 $on_mod(Loaded) {
-#ifdef GEODE_IS_WINDOWS
-    AllocConsole();
-    FILE* f;
-    freopen_s(&f, "CONOUT$", "w", stdout);
-    SetConsoleTitleA("Geode Predictive Input Buffer - Live Console");
-    printf("============================================================\n");
-    printf(" [InputBuffer] v4.6 LOADED (Wave Spikes/Saws Trajectory Fix)\n");
-    printf(" [InputBuffer] Starting Mode: STAGE 1 (2 All / 2 Wave)\n");
-    printf(" [InputBuffer] Press F6 in-level to cycle: 2/2 -> 4/4 -> 8/8 -> 16/8 -> OFF\n");
-    printf(" [InputBuffer] Port to Geode 6/2.2091 by: @n1tr0rmx_\n");
-    printf("============================================================\n");
-#endif
+    log::info("============================================================");
+    log::info(" [InputBuffer] Predictive Input Buffer + Wave Autopilot loaded");
+    log::info(" [InputBuffer] Windows: F6 cycles the buffer stage, F7 cycles the autopilot (Off/Rescue/Full)");
+    log::info(" [InputBuffer] Original mod by lilWC | Geode 6 / 2.2091 port by @n1tr0rmx_");
+    log::info("============================================================");
+
+    refreshConfig();
     s_sim.setPresetFromSetting(Mod::get()->getSettingValue<std::string>("buffer-stage"));
+    s_sim.onApModeChanged();
+
     listenForSettingChanges<std::string>("buffer-stage", [](std::string value) {
         s_sim.setPresetFromSetting(value);
     });
     listenForSettingChanges<bool>("debug-overlay", [](bool enabled) {
         configureDebugOverlay(PlayLayer::get(), enabled);
     });
+    watchSetting<std::string>("autopilot-mode");
+    watchSetting<int64_t>("autopilot-horizon");
+    watchSetting<int64_t>("autopilot-replan");
+    watchSetting<int64_t>("autopilot-budget-us");
+    watchSetting<int64_t>("autopilot-rescue-horizon");
+    watchSetting<int64_t>("spam-interval");
+    watchSetting<int64_t>("spam-streak");
+    watchSetting<bool>("block-submit");
 }
 
 class $modify(BufPlayLayer, PlayLayer) {
@@ -582,7 +923,12 @@ class $modify(BufPlayLayer, PlayLayer) {
 
     void destroyPlayer(PlayerObject* player, GameObject* gameObject) {
         if (s_sim.checkSimulationDeath(player)) return;
+        // A real death in an assisted attempt must not save a new best percentage
+        // either (same technique as the completion block in levelComplete()).
+        bool previous = false;
+        bool forced = s_cfg.blockSubmit && s_sim.wasAssisted() && setTestMode(this, true, &previous);
         PlayLayer::destroyPlayer(player, gameObject);
+        if (forced) setTestMode(this, previous, nullptr);
         if (player && player->m_isDead) s_sim.resetInput();
     }
 
@@ -590,6 +936,27 @@ class $modify(BufPlayLayer, PlayLayer) {
         s_sim.resetInput();
         PlayLayer::resetLevel();
         s_sim.resetInput();
+        // A fresh normal attempt starts clean. Practice keeps the flag (its
+        // completions are never submitted anyway).
+        if (!isPracticeMode(this)) s_sim.clearAssist();
+    }
+
+    // If the attempt was assisted, complete it in "test mode" so it is not
+    // saved/submitted (setting: Don't Submit Assisted Completions).
+    void levelComplete() {
+        if (!(s_cfg.blockSubmit && s_sim.wasAssisted())) {
+            PlayLayer::levelComplete();
+            return;
+        }
+        bool previous = false;
+        bool forced = setTestMode(this, true, &previous);
+        if (forced) {
+            log::info("[InputBuffer] Assisted attempt: completion will not be submitted.");
+        } else {
+            log::warn("[InputBuffer] Could not block submission (test-mode flag not available in this SDK).");
+        }
+        PlayLayer::levelComplete();
+        if (forced) setTestMode(this, previous, nullptr);
     }
 
     void playEndAnimationToPos(cocos2d::CCPoint p0) {
@@ -707,20 +1074,25 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
 
     void collisionCheckObjects(PlayerObject* player, std::vector<GameObject*>* vec, int objectsCount, float dt) {
         if (s_sim.isSimulating()) {
-            std::vector<GameObject*> extra;
-            extra.reserve(objectsCount);
-            for (int i = 0; i < objectsCount; i++) {
-                GameObject* obj = vec->at(i);
-                if (!obj) continue;
-                if (obj->m_objectType == GameObjectType::Solid ||
-                    obj->m_objectType == GameObjectType::Hazard ||
-                    obj->m_objectType == GameObjectType::AnimatedHazard ||
-                    obj->m_objectType == GameObjectType::CollisionObject ||
-                    obj->m_objectType == GameObjectType::Slope) {
-                    extra.push_back(obj);
+            // Reused buffer: this runs thousands of times per autopilot plan.
+            static thread_local std::vector<GameObject*> extra;
+            extra.clear();
+            if (vec) {
+                size_t n = objectsCount > 0 ? static_cast<size_t>(objectsCount) : 0;
+                if (n > vec->size()) n = vec->size();
+                for (size_t i = 0; i < n; i++) {
+                    GameObject* obj = (*vec)[i];
+                    if (!obj) continue;
+                    if (obj->m_objectType == GameObjectType::Solid ||
+                        obj->m_objectType == GameObjectType::Hazard ||
+                        obj->m_objectType == GameObjectType::AnimatedHazard ||
+                        obj->m_objectType == GameObjectType::CollisionObject ||
+                        obj->m_objectType == GameObjectType::Slope) {
+                        extra.push_back(obj);
+                    }
                 }
             }
-            GJBaseGameLayer::collisionCheckObjects(player, &extra, extra.size(), dt);
+            GJBaseGameLayer::collisionCheckObjects(player, &extra, static_cast<int>(extra.size()), dt);
             return;
         }
         GJBaseGameLayer::collisionCheckObjects(player, vec, objectsCount, dt);
