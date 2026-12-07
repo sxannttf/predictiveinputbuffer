@@ -22,6 +22,7 @@
                 "4 / 4",
                 "8 / 8",
                 "16 / 8",
+                "16 / 16",
                 "32 / 8",
                 "32 / 32",
                 "Off"
@@ -97,6 +98,18 @@
             "default": 3,
             "min": 2,
             "max": 10
+        },
+        "smart-lookahead": {
+            "type": "bool",
+            "name": "Smart Buffer",
+            "description": "The buffer only delays an input when that turns a hopeless situation into one that has a way out. It leaves the input alone when the structure is impossible or an orb/pad/portal is near (the simulation can't judge those). Costs a little more CPU.",
+            "default": true
+        },
+        "autopilot-deadend-check": {
+            "type": "bool",
+            "name": "Autopilot Dead-End Check (experimental)",
+            "description": "Autopilot rejects plans that survive the lookahead window but end in a dead end. Only partly effective (it can only see about twice the lookahead) and costs noticeably more CPU. Off by default.",
+            "default": false
         }
     }
 }
