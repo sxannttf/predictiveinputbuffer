@@ -14,6 +14,7 @@ endif()
 add_library(${PROJECT_NAME} SHARED
     src/main.cpp
     src/planner.hpp
+    src/scan.hpp
 )
 
 if (NOT DEFINED ENV{GEODE_SDK})

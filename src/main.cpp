@@ -11,11 +11,14 @@
 #endif
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
 #include "planner.hpp"
+#include "scan.hpp"
 
 using namespace geode::prelude;
 
@@ -28,6 +31,8 @@ constexpr auto DebugLabelID = "ai.predictivebuffer/debug-log";
 
 enum class ApMode { Off = 0, Rescue = 1, Full = 2 };
 
+enum class ScanMode { Off = 0, Listed = 1, All = 2 };
+
 struct Config {
     ApMode apMode = ApMode::Off;
     int apHorizon = 48;        // ticks of lookahead for the planner
@@ -37,10 +42,16 @@ struct Config {
     int spamInterval = 8;      // Wave spam guard: max ticks between "rapid" inputs
     int spamStreak = 3;        // Wave spam guard: rapid inputs in a row to bypass the buffer
     bool blockSubmit = true;   // don't submit completions of assisted attempts
-    bool smartLookahead = true; // buffer: only delay when it turns a hopeless input into one with a way out
+    bool smartLookahead = false; // buffer (experimental): veto delays that lead nowhere / sit near orbs, pads, portals
     bool deadEndCheck = false;  // autopilot (experimental): reject plans that end in a dead end
     int apSwitches = 6;        // toggles allowed per autopilot plan
     int deepSwitches = 10;     // toggles allowed in the continuation search
+    ScanMode scanMode = ScanMode::Listed;  // level route scan: Off / only listed levels / all levels
+    std::string scanLevels;    // comma separated level IDs (setting "scan-levels", F8 edits it)
+    int scanTimeLimitS = 10;   // wall-clock limit of one scan
+    int scanWidth = 48;        // states kept per tick by the scan
+    int routeTol = 6;          // how far (units) the player may be from the route and still follow it
+    bool routeAssistBuffer = true;  // buffer aligns clicks to the route
     int deepPct = 75;          // continuation must survive this % of the window (narrow bands need many toggles)
 };
 Config s_cfg;
@@ -65,6 +76,64 @@ char const* apModeName(ApMode m) {
     }
 }
 
+ScanMode parseScanMode(std::string const& v) {
+    if (v == "Off") return ScanMode::Off;
+    if (v == "All levels") return ScanMode::All;
+    return ScanMode::Listed;
+}
+
+std::vector<int64_t> parseLevelList(std::string const& text) {
+    std::vector<int64_t> out;
+    std::string cur;
+    auto flush = [&] {
+        if (!cur.empty()) {
+            char* end = nullptr;
+            long long v = std::strtoll(cur.c_str(), &end, 10);
+            if (end && *end == '\0' && v > 0) out.push_back(static_cast<int64_t>(v));
+            cur.clear();
+        }
+    };
+    for (char c : text) {
+        if (c >= '0' && c <= '9') cur.push_back(c);
+        else if (c == ',' || c == ';' || c == ' ' || c == '\t' || c == '\n') flush();
+        else cur.push_back('x');  // makes the whole token invalid
+    }
+    flush();
+    return out;
+}
+
+std::string formatLevelList(std::vector<int64_t> const& ids) {
+    std::string out;
+    for (size_t i = 0; i < ids.size(); i++) {
+        if (i) out += ",";
+        out += std::to_string(ids[i]);
+    }
+    return out;
+}
+
+// Level ID: the field type differs between SDK versions (plain int or a wrapper with value()).
+template <class L>
+int64_t levelIdOf(L* layer) {
+    if (!layer || !layer->m_level) return 0;
+    if constexpr (requires { layer->m_level->m_levelID.value(); }) {
+        return static_cast<int64_t>(layer->m_level->m_levelID.value());
+    } else if constexpr (requires { static_cast<int64_t>(layer->m_level->m_levelID); }) {
+        return static_cast<int64_t>(layer->m_level->m_levelID);
+    } else {
+        return 0;
+    }
+}
+
+template <class L>
+float levelLengthOf(L* layer) {
+    if constexpr (requires { static_cast<float>(layer->m_levelLength); }) {
+        return layer ? static_cast<float>(layer->m_levelLength) : 0.f;
+    } else {
+        (void)layer;
+        return 0.f;
+    }
+}
+
 void refreshConfig() {
     auto mod = Mod::get();
     s_cfg.apMode = parseApMode(mod->getSettingValue<std::string>("autopilot-mode"));
@@ -77,6 +146,12 @@ void refreshConfig() {
     s_cfg.blockSubmit = mod->getSettingValue<bool>("block-submit");
     s_cfg.smartLookahead = mod->getSettingValue<bool>("smart-lookahead");
     s_cfg.deadEndCheck = mod->getSettingValue<bool>("autopilot-deadend-check");
+    s_cfg.scanMode = parseScanMode(mod->getSettingValue<std::string>("level-scan"));
+    s_cfg.scanLevels = mod->getSettingValue<std::string>("scan-levels");
+    s_cfg.scanTimeLimitS = clampInt(mod->getSettingValue<int64_t>("scan-time-limit"), 1, 60);
+    s_cfg.scanWidth = clampInt(mod->getSettingValue<int64_t>("scan-width"), 8, 200);
+    s_cfg.routeTol = clampInt(mod->getSettingValue<int64_t>("route-tolerance"), 1, 30);
+    s_cfg.routeAssistBuffer = mod->getSettingValue<bool>("route-assist-buffer");
 }
 
 // ---- SDK-tolerant helpers -------------------------------------------------
@@ -226,6 +301,18 @@ private:
     bool m_f6Down = false;
     bool m_f7Down = false;
     bool m_simUntrusted = false;   // an orb/pad/portal showed up inside a simulated path
+
+    // Level route (scan)
+    ipb::Route m_route;
+    int64_t m_routeLevelId = 0;
+    int m_scanFailures = 0;
+    int m_scanObjSeen = 0;         // solid/hazard sightings during a scan (0 = collisions not ready)
+    int m_layerObjSeen = 0;
+    float m_scanEndX = 0.f;        // known level end (0 = unknown; also used by tests)
+    bool m_scanning = false;
+    bool m_scanSkipLogged = false;
+    bool m_routeOnPrev = false;
+    bool m_f8Down = false;
     PlayerObject* m_snap1 = nullptr;  // end-of-plan snapshots (dead-end check)
     PlayerObject* m_snap2 = nullptr;
 
@@ -283,6 +370,7 @@ public:
         m_simulating = false;
         m_firingBuffered = false;
         m_assisted = false;
+        clearRoute();
         resetInput();
     }
 
@@ -302,6 +390,8 @@ public:
 
     void clearAssist() { m_assisted = false; }
     void markUntrusted() { m_simUntrusted = true; }
+    void markObjectsSeen(int n) { m_scanObjSeen += n; m_layerObjSeen += n; }
+    bool hasRoute() const { return m_route.ready; }
     bool wasAssisted() const { return m_assisted; }
 
     void quit() {
@@ -329,6 +419,7 @@ public:
         m_havePlan = false;
         m_apActive = false;
         m_apOverriding = false;
+        clearRoute();
     }
 
     // Called when the autopilot mode changes (setting or F7).
@@ -527,6 +618,264 @@ public:
     }
 
     // ------------------------------------------------------------------------
+    //  Level route scan
+    //  An optional, per-level pre-computation: a tick-by-tick search for a path
+    //  through the whole level, assuming the player stays in Wave. It is only
+    //  trusted where the simulation is: it stops at orbs/pads/portals, and the
+    //  autopilot/buffer fall back to live planning whenever the player is not
+    //  on the route.
+    // ------------------------------------------------------------------------
+
+    void clearRoute() {
+        m_route = ipb::Route{};
+        m_routeLevelId = 0;
+        m_scanFailures = 0;
+        m_scanSkipLogged = false;
+        m_routeOnPrev = false;
+    }
+
+    // World adaptor for ipb::BeamScan: snapshots live in hidden PlayerObjects, all the
+    // physics runs on m_simPlayer1 (so the death hook keeps working).
+    struct ScanWorld {
+        TrajectoryBufferSim* s;
+        PlayLayer* pl;
+        float dt;
+        float endX;
+        std::vector<PlayerObject*> slots;
+        std::vector<int> freeIds;
+        int emptyLayers = 0;
+
+        int allocSlot() {
+            if (!freeIds.empty()) {
+                int i = freeIds.back();
+                freeIds.pop_back();
+                return i;
+            }
+            slots.push_back(s->createTrajectoryPlayer());
+            return static_cast<int>(slots.size()) - 1;
+        }
+        void freeSlot(int i) { freeIds.push_back(i); }
+
+        void dispose() {
+            for (PlayerObject* p : slots) {
+                if (!p) continue;
+                p->removeFromParentAndCleanup(true);
+                p->release();
+            }
+            slots.clear();
+            freeIds.clear();
+        }
+
+        ipb::StepResult step(int src, bool hold, int dst) {
+            PlayerObject* sim = s->m_simPlayer1;
+            s->m_simulating = true;
+            s->m_simulationDead = false;
+            s->m_simUntrusted = false;
+            s->syncSimPlayer(sim, slots[src]);
+            // Applied every tick on purpose: the state is reloaded from a snapshot each time,
+            // so this guarantees the simulated hold state is the one being searched.
+            if (hold) sim->pushButton(PlayerButton::Jump);
+            else sim->releaseButton(PlayerButton::Jump);
+            sim->update(dt);
+            sim->updateRotation(dt);
+
+            ipb::StepResult r;
+            r.alive = !s->m_simulationDead;
+            if (r.alive) {
+                s->resetCollisionLog(sim);
+                pl->checkCollisions(sim, dt, false);
+                r.alive = !s->m_simulationDead;
+            }
+            if (r.alive) {
+                r.x = sim->getPositionX();
+                r.y = sim->getPositionY();
+                r.finished = endX > 0.f && r.x >= endX;
+                r.boundary = s->m_simUntrusted;
+                s->syncSimPlayer(slots[dst], sim);
+            }
+            s->m_simulating = false;
+            return r;
+        }
+
+        // Called once per tick: true when nothing solid has been seen for a long time
+        // (we are past the end of the level).
+        bool layerDone(int) {
+            bool const empty = s->m_layerObjSeen == 0;
+            s->m_layerObjSeen = 0;
+            emptyLayers = empty ? emptyLayers + 1 : 0;
+            return emptyLayers >= 480;
+        }
+    };
+
+    bool scanEnabledFor(PlayLayer* pl) const {
+        if (s_cfg.scanMode == ScanMode::Off) return false;
+        if (s_cfg.scanMode == ScanMode::All) return true;
+        int64_t const id = levelIdOf(pl);
+        if (id <= 0) return false;
+        for (int64_t v : parseLevelList(s_cfg.scanLevels)) {
+            if (v == id) return true;
+        }
+        return false;
+    }
+
+    // F8: add/remove the current level from the scan list.
+    void toggleScanLevel() {
+        PlayLayer* pl = PlayLayer::get();
+        int64_t const id = levelIdOf(pl);
+        if (id <= 0) {
+            log::info("[InputBuffer] Level scan: this level has no ID (local/unsaved level); use \"All levels\" mode.");
+            return;
+        }
+        auto ids = parseLevelList(s_cfg.scanLevels);
+        bool removed = false;
+        for (size_t i = 0; i < ids.size(); i++) {
+            if (ids[i] == id) {
+                ids.erase(ids.begin() + static_cast<long>(i));
+                removed = true;
+                break;
+            }
+        }
+        if (!removed) ids.push_back(id);
+        s_cfg.scanLevels = formatLevelList(ids);
+        Mod::get()->setSettingValue<std::string>("scan-levels", s_cfg.scanLevels);
+        if (removed) {
+            clearRoute();
+            log::info("[InputBuffer] Level scan OFF for level {}", id);
+            setOverlayText(pl, fmt::format("Level scan OFF for level {}", id));
+        } else {
+            m_scanFailures = 0;
+            log::info("[InputBuffer] Level scan ON for level {}: it will scan at the next restart (the level must start in Wave)", id);
+            setOverlayText(pl, fmt::format("Level scan ON for level {}\nScans at the next restart", id));
+        }
+    }
+
+    // Called after PlayLayer::resetLevel(). Scans once per level, only if enabled for it.
+    void maybeScan(PlayLayer* pl) {
+        if (!pl || !m_simPlayer1 || m_scanning) return;
+        if (!scanEnabledFor(pl)) return;
+        int64_t const id = levelIdOf(pl);
+        if (m_route.ready && m_routeLevelId == id) return;
+        if (m_scanFailures >= 2) return;
+
+        PlayerObject* p1 = pl->m_player1;
+        bool const eligible = p1 && !p1->m_isDead && p1->m_isDart && !pl->m_gameState.m_isDualMode &&
+                              !levelIsPlatformer(pl) && !isPracticeMode(pl);
+        if (!eligible) {
+            if (!m_scanSkipLogged) {
+                m_scanSkipLogged = true;
+                log::info("[InputBuffer] Level scan skipped: it needs a level that starts in Wave (no Dual, no platformer, not Practice).");
+            }
+            return;
+        }
+        runScan(pl, id);
+    }
+
+    void runScan(PlayLayer* pl, int64_t levelId) {
+        PlayerObject* p1 = pl->m_player1;
+        m_scanning = true;
+        m_scanObjSeen = 0;
+        m_layerObjSeen = 0;
+
+        float endX = m_scanEndX > 0.f ? m_scanEndX : levelLengthOf(pl);
+        ScanWorld world{this, pl, getValidDt(), endX, {}, {}, 0};
+        int const startSlot = world.allocSlot();
+        syncSimPlayer(world.slots[startSlot], p1);
+
+        ipb::ScanConfig cfg;
+        cfg.width = s_cfg.scanWidth;
+        ipb::BeamScan<ScanWorld> scan(world, cfg);
+        scan.start(startSlot, p1->getPositionX(), p1->getPositionY());
+
+        log::info("[InputBuffer] Level scan started (level {}, width {}, limit {} s)...", levelId, cfg.width, s_cfg.scanTimeLimitS);
+        auto const t0 = std::chrono::steady_clock::now();
+        int64_t const limitUs = static_cast<int64_t>(s_cfg.scanTimeLimitS) * 1000000;
+        int64_t nextLogUs = 2000000;
+        ipb::ScanStatus st = ipb::ScanStatus::Running;
+        while (st == ipb::ScanStatus::Running && usSince(t0) < limitUs) {
+            st = scan.run(100000);
+            if (usSince(t0) >= nextLogUs) {
+                nextLogUs += 2000000;
+                log::info("[InputBuffer] Level scan: tick {} ({} states)...", scan.tick(), scan.states());
+            }
+        }
+
+        ipb::Route route;
+        char const* outcome = "";
+        if (st == ipb::ScanStatus::Done) {
+            route = scan.route();
+            outcome = route.truncated ? "cut at an orb/pad/portal or at the tick limit" : "reached the end";
+        } else if (st == ipb::ScanStatus::Running) {
+            route = scan.partialRoute();
+            outcome = "time limit hit (partial route)";
+        } else {
+            outcome = "NO WAY FOUND";
+            log::info("[InputBuffer] Level scan: every path dies by tick {}. This structure looks impossible (or the simulation cannot reproduce it).", scan.failedAtTick());
+        }
+        scan.releaseAll();
+        world.dispose();
+        m_scanning = false;
+        m_simulating = false;
+
+        bool valid = route.ready && route.act.size() >= 20 && route.rx.back() > route.rx.front() + 1.f;
+        if (valid && m_scanObjSeen <= 0) {
+            valid = false;
+            log::warn("[InputBuffer] Level scan: no solid objects were seen, so collisions were not ready. It will retry later.");
+        } else if (route.ready && !valid) {
+            log::warn("[InputBuffer] Level scan: the result is unusable (the player position did not advance in the simulation).");
+        }
+        if (!valid) {
+            m_scanFailures++;
+            return;
+        }
+        m_route = std::move(route);
+        m_routeLevelId = levelId;
+        m_routeOnPrev = false;
+        log::info("[InputBuffer] Level scan done in {:.1f} s: {} ticks ({}). Route active.",
+                  usSince(t0) / 1e6, m_route.act.size(), outcome);
+        setOverlayText(pl, fmt::format("Level scan done: {} ticks ({})", m_route.act.size(), outcome));
+    }
+
+    // Is the real player on the route? If so, which tick of it?
+    bool routeLookup(PlayerObject* p1, int& idx) const {
+        if (!m_route.ready || m_route.act.empty() || !p1) return false;
+        auto const& rx = m_route.rx;
+        float const x = p1->getPositionX();
+        float const y = p1->getPositionY();
+        if (x < rx.front() - 2.f || x > rx.back() + 2.f) return false;
+        size_t i = static_cast<size_t>(std::lower_bound(rx.begin(), rx.end(), x) - rx.begin());
+        if (i >= rx.size()) i = rx.size() - 1;
+        if (i > 0 && std::fabs(rx[i - 1] - x) < std::fabs(rx[i] - x)) i--;
+        if (std::fabs(m_route.ry[i] - y) > static_cast<float>(s_cfg.routeTol)) return false;
+        idx = static_cast<int>(i);
+        return true;
+    }
+
+    void routeNote(PlayLayer* pl, bool on) {
+        if (!m_route.ready || on == m_routeOnPrev) return;
+        m_routeOnPrev = on;
+        log::info("[InputBuffer] Route: {}", on ? "following the scanned route" : "off route -> live planner");
+        if (overlayVisible(pl)) {
+            setOverlayText(pl, on ? "Route: following the scanned route" : "Route: off route -> live planner");
+        }
+    }
+
+    // For the buffer. -1 = no route information (use the normal logic),
+    // 0 = this input already matches the route (let it through), d > 0 = delay by d ticks
+    // so it lands where the route toggles.
+    int routeDelayFor(PlayerObject* p1, bool push, int maxDelay) const {
+        int i = 0;
+        if (!routeLookup(p1, i)) return -1;
+        bool const want = push;
+        if ((m_route.act[static_cast<size_t>(i)] != 0) == want) return 0;
+        for (int d = 1; d <= maxDelay; d++) {
+            size_t const j = static_cast<size_t>(i + d);
+            if (j >= m_route.act.size()) break;
+            if ((m_route.act[j] != 0) == want) return d;
+        }
+        return -1;
+    }
+
+    // ------------------------------------------------------------------------
     //  Wave autopilot
     // ------------------------------------------------------------------------
 
@@ -706,7 +1055,14 @@ public:
                 m_apOverriding = false;
                 m_havePlan = false;
                 desired = m_physicalHolding;
+            } else if (int ri = 0; routeLookup(p1, ri)) {
+                // Your input would crash and the scanned route knows the way: use it.
+                routeNote(pl, true);
+                m_apOverriding = true;
+                m_havePlan = false;
+                desired = m_route.act[static_cast<size_t>(ri)] != 0;
             } else {
+                routeNote(pl, false);
                 ensurePlan(pl, p1, p2, isDual);
                 if (m_plan.survival > surv && !m_simUntrusted) {
                     m_apOverriding = true;
@@ -719,9 +1075,17 @@ public:
             if (m_apOverriding && desired != m_physicalHolding) m_assisted = true;
         } else {  // Full
             m_apOverriding = true;
-            ensurePlan(pl, p1, p2, isDual);
-            desired = m_plan.actionAt(m_planAge);
             m_assisted = true;
+            int ri = 0;
+            if (routeLookup(p1, ri)) {
+                routeNote(pl, true);
+                m_havePlan = false;
+                desired = m_route.act[static_cast<size_t>(ri)] != 0;
+            } else {
+                routeNote(pl, false);
+                ensurePlan(pl, p1, p2, isDual);
+                desired = m_plan.actionAt(m_planAge);
+            }
         }
         m_planAge++;
 
@@ -756,10 +1120,13 @@ public:
         }
         bool const f6 = focused && (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
         bool const f7 = focused && (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+        bool const f8 = focused && (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
         if (f6 && !m_f6Down) cycleBuffer();
         if (f7 && !m_f7Down) cycleAutopilot();
+        if (f8 && !m_f8Down) toggleScanLevel();
         m_f6Down = f6;
         m_f7Down = f7;
+        m_f8Down = f8;
 #endif
     }
 
@@ -768,57 +1135,65 @@ public:
     // ------------------------------------------------------------------------
 
     // Returns how many ticks to delay this input (0 = let it through untouched).
-    // The input is only delayed when that turns a situation with NO way out into
-    // one that has one. If nothing helps (impossible structure) or the simulation
-    // cannot be trusted (orb/pad/portal near), the input is left alone.
+    //
+    // CLASSIC (default): the original rule. If the input as it is would die inside the
+    // window, look for the earliest delay (up to the stage limit) that survives it.
+    // SMART (setting, experimental): the same candidate, but it is vetoed when the
+    // delayed path has no way out, or when an orb/pad/portal is near.
     int decideDelay(PlayLayer* pl, PlayerObject* p1, PlayerObject* p2, bool isDual, bool push,
                     bool isWave, bool isMiniWave, int maxDelay, int& ticksFrame0, std::string& note) {
         int const horizon = isMiniWave ? 50 : (isWave ? 65 : 160);
         m_simUntrusted = false;
 
-        // 1. The input as it is, held until the end of the window.
+        // 1. Immediate input, held until the end of the window.
         ticksFrame0 = getSurvivalTicks(pl, p1, p2, isDual, 0, push, horizon);
         if (ticksFrame0 >= horizon) return 0;
 
-        // 2. The input as it is, but the player keeps playing afterwards. If some
-        //    sequence of later inputs survives, the situation is not lost: don't touch it.
-        if (s_cfg.smartLookahead) {
-            auto plan = planFrom(pl, p1, p2, isDual, push, {}, horizon);
-            if (hasWayOut(plan, horizon)) return 0;
-        }
-
-        // 3. Delayed input, held until the end of the window (cheap).
+        // 2. Earliest delay that clears it.
         int found = 0;
+        int bestTicks = ticksFrame0;
         auto const scanStart = std::chrono::steady_clock::now();
-        constexpr int64_t kScanBudgetUs = 4000;
+        constexpr int64_t kScanBudgetUs = 4000;  // big stages (32 ticks) can mean ~5000 simulated ticks
         for (int d = 1; d <= maxDelay; d++) {
             if (d > 1 && usSince(scanStart) > kScanBudgetUs) break;
-            if (getSurvivalTicks(pl, p1, p2, isDual, d, push, horizon) >= horizon) {
+            int const ticks = getSurvivalTicks(pl, p1, p2, isDual, d, push, horizon);
+            if (isWave) {
+                // Delaying a turn inside a flat corridor naturally adds ~(2 * delay) ticks against
+                // the opposite wall; require clearly more than that, so we only buffer when the
+                // delayed trajectory really clears a spike, sawblade or corner.
+                int const minClearedGain = (d * 2) + 10;
+                if (ticks >= horizon && (ticks - ticksFrame0) >= (d * 2) + 6) {
+                    found = d;
+                    bestTicks = ticks;
+                    break;
+                }
+                if (ticks >= ticksFrame0 + minClearedGain && ticks > bestTicks + 2) {
+                    found = d;
+                    bestTicks = ticks;
+                    if (ticks >= horizon) break;
+                }
+            } else if (ticks >= horizon) {
+                // Outside Wave only a delay that survives the WHOLE window counts.
                 found = d;
+                bestTicks = ticks;
                 break;
             }
         }
+        if (!found) return 0;
 
-        // 4. Delayed input, with later inputs allowed (coarse set of delays).
-        if (!found && s_cfg.smartLookahead) {
-            static constexpr int kDelays[] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
-            for (int d : kDelays) {
-                if (d > maxDelay) break;
-                auto plan = planFrom(pl, p1, p2, isDual, !push, {d}, horizon);
-                if (hasWayOut(plan, horizon)) {
-                    found = d;
-                    break;
+        // 3. Smart veto (off by default).
+        if (s_cfg.smartLookahead) {
+            if (m_simUntrusted) {
+                note = "orb/pad/portal near: input untouched";
+                return 0;
+            }
+            if (isWave) {
+                auto plan = planFrom(pl, p1, p2, isDual, !push, {found}, horizon);
+                if (!hasWayOut(plan, horizon)) {
+                    note = "no way out after the delay: input untouched";
+                    return 0;
                 }
             }
-        }
-
-        if (m_simUntrusted) {
-            note = "orb/pad/portal near: input untouched";
-            return 0;
-        }
-        if (!found) {
-            note = "no way out found: input untouched";
-            return 0;
         }
         return found;
     }
@@ -863,6 +1238,12 @@ public:
             return true;
         }
 
+        // On a scanned route the buffer knows where the path toggles, so the spam guard
+        // (which exists because the buffer is blind) must not push it aside.
+        int routeIdxNow = 0;
+        bool const routeOn = !isDual && s_cfg.routeAssistBuffer && m_route.ready && p1->m_isDart &&
+                             routeLookup(p1, routeIdxNow);
+
 
         // 1. NEVER touch Ship mode (or Dual with Ship)
         if (p1->m_isShip || (isDual && p2 && p2->m_isShip)) {
@@ -882,7 +1263,7 @@ public:
             m_rapidInputStreak = rapid ? m_rapidInputStreak + 1 : 0;
             m_ticksSinceLastInput = 0;
             bool const waveNow = p1->m_isDart || (isDual && p2 && p2->m_isDart);
-            if (waveNow && m_rapidInputStreak >= s_cfg.spamStreak) {
+            if (waveNow && !routeOn && m_rapidInputStreak >= s_cfg.spamStreak) {
                 // Spam: stop holding input back. This input carries the real mouse
                 // state, which supersedes the one that was waiting.
                 m_waitTicks = -1;
@@ -918,7 +1299,7 @@ public:
         }
         m_ticksSinceLastInput = 0;
 
-        if (isWave && m_rapidInputStreak >= s_cfg.spamStreak) {
+        if (isWave && !routeOn && m_rapidInputStreak >= s_cfg.spamStreak) {
             m_gameHolding = push;
             return true;
         }
@@ -935,6 +1316,23 @@ public:
         char const* act = push ? "PRESS" : "RELEASE";
 
         int const maxDelay = isWave ? m_maxTicksWave : m_maxTicksNormal;
+
+        // With a scanned route the buffer knows where the path toggles: line the click up with it.
+        if (isWave && !isDual && s_cfg.routeAssistBuffer && m_route.ready) {
+            int const rd = routeDelayFor(p1, push, maxDelay);
+            if (rd == 0) {
+                m_gameHolding = push;
+                return true;
+            }
+            if (rd > 0) {
+                m_assisted = true;
+                log::info("[InputBuffer] ROUTE +{} ticks ({:.2f} frames @ 60fps) {} [Limit: {}]", rd, rd / 4.0f, act, maxDelay);
+                setOverlayText(pl, fmt::format("Input Buffer Debug\nROUTE +{} ticks | {}", rd, act));
+                m_bufferedPush = push;
+                m_waitTicks = rd;
+                return false;
+            }
+        }
         int ticksFrame0 = 0;
         std::string note;
         int const bestDelay = decideDelay(pl, p1, p2, isDual, push, isWave, isMiniWave, maxDelay,
@@ -1039,7 +1437,7 @@ static void watchSetting(char const* key) {
 $on_mod(Loaded) {
     log::info("============================================================");
     log::info(" [InputBuffer] Predictive Input Buffer + Wave Autopilot loaded");
-    log::info(" [InputBuffer] Windows: F6 cycles the buffer stage, F7 cycles the autopilot (Off/Rescue/Full)");
+    log::info(" [InputBuffer] Windows: F6 buffer stage, F7 autopilot (Off/Rescue/Full), F8 toggle level scan for the current level");
     log::info(" [InputBuffer] Original mod by lilWC | Geode 6 / 2.2091 port by @n1tr0rmx_");
     log::info("============================================================");
 
@@ -1063,6 +1461,12 @@ $on_mod(Loaded) {
     watchSetting<bool>("block-submit");
     watchSetting<bool>("smart-lookahead");
     watchSetting<bool>("autopilot-deadend-check");
+    watchSetting<std::string>("level-scan");
+    watchSetting<std::string>("scan-levels");
+    watchSetting<int64_t>("scan-time-limit");
+    watchSetting<int64_t>("scan-width");
+    watchSetting<int64_t>("route-tolerance");
+    watchSetting<bool>("route-assist-buffer");
 }
 
 class $modify(BufPlayLayer, PlayLayer) {
@@ -1096,6 +1500,7 @@ class $modify(BufPlayLayer, PlayLayer) {
         // A fresh normal attempt starts clean. Practice keeps the flag (its
         // completions are never submitted anyway).
         if (!isPracticeMode(this)) s_sim.clearAssist();
+        s_sim.maybeScan(this);  // only does anything for levels enabled for scanning
     }
 
     // If the attempt was assisted, complete it in "test mode" so it is not
@@ -1250,6 +1655,7 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
                     }
                 }
             }
+            s_sim.markObjectsSeen(static_cast<int>(extra.size()));
             GJBaseGameLayer::collisionCheckObjects(player, &extra, static_cast<int>(extra.size()), dt);
             return;
         }

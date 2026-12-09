@@ -101,15 +101,62 @@
         },
         "smart-lookahead": {
             "type": "bool",
-            "name": "Smart Buffer",
-            "description": "The buffer only delays an input when that turns a hopeless situation into one that has a way out. It leaves the input alone when the structure is impossible or an orb/pad/portal is near (the simulation can't judge those). Costs a little more CPU.",
-            "default": true
+            "name": "Smart Buffer (experimental)",
+            "description": "Off = the classic buffer. On = the buffer additionally refuses to delay a click when the delayed path has no way out (Wave) or when an orb/pad/portal is near (the simulation can't judge those). Can make the buffer act less. Costs a little more CPU.",
+            "default": false
         },
         "autopilot-deadend-check": {
             "type": "bool",
             "name": "Autopilot Dead-End Check (experimental)",
             "description": "Autopilot rejects plans that survive the lookahead window but end in a dead end. Only partly effective (it can only see about twice the lookahead) and costs noticeably more CPU. Off by default.",
             "default": false
+        },
+        "level-scan": {
+            "type": "string",
+            "name": "Level Scan",
+            "description": "Pre-computes a route through the level (Wave autopilot/buffer then follow it). Off: never. Listed levels: only the IDs in the list below (F8 adds/removes the current level). All levels: every level. Works only for levels that START in Wave and stay in Wave; the route stops at orbs/pads/portals. A scan can freeze the game for a few seconds.",
+            "default": "Listed levels",
+            "one-of": [
+                "Off",
+                "Listed levels",
+                "All levels"
+            ]
+        },
+        "scan-levels": {
+            "type": "string",
+            "name": "Levels To Scan (IDs)",
+            "description": "Comma-separated level IDs, for example: 128, 4284013. On Windows press F8 inside a level to add/remove it.",
+            "default": ""
+        },
+        "scan-time-limit": {
+            "type": "int",
+            "name": "Scan Time Limit (seconds)",
+            "description": "Longest a scan may take. If hit, the route covers only the part scanned so far.",
+            "default": 10,
+            "min": 1,
+            "max": 60
+        },
+        "scan-width": {
+            "type": "int",
+            "name": "Scan Width (states per tick)",
+            "description": "Higher explores more paths in wide areas but is slower and uses more memory.",
+            "default": 48,
+            "min": 8,
+            "max": 200
+        },
+        "route-tolerance": {
+            "type": "int",
+            "name": "Route Tolerance (units)",
+            "description": "How far from the scanned path you can be and still be considered on it. Off the route, the live planner takes over.",
+            "default": 6,
+            "min": 1,
+            "max": 30
+        },
+        "route-assist-buffer": {
+            "type": "bool",
+            "name": "Buffer Follows Route",
+            "description": "With a route, the buffer delays your click so it lands where the route toggles.",
+            "default": true
         }
     }
 }
