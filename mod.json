@@ -99,10 +99,16 @@
             "min": 2,
             "max": 10
         },
+        "skip-on-special": {
+            "type": "bool",
+            "name": "Skip Buffer on Orbs / Pads / Portals",
+            "description": "On (recommended) = if the simulated path touches an orb, pad, or portal (which the simulation cannot reproduce), leave your input untouched instead of delaying it blindly.",
+            "default": true
+        },
         "smart-lookahead": {
             "type": "bool",
             "name": "Smart Buffer (experimental)",
-            "description": "Off = the classic buffer. On = the buffer additionally refuses to delay a click when the delayed path has no way out (Wave) or when an orb/pad/portal is near (the simulation can't judge those). Can make the buffer act less. Costs a little more CPU.",
+            "description": "Off = the classic buffer. On = in Wave, additionally refuse to delay a click when the delayed path has no way out. Can make the buffer act less. Costs a little more CPU.",
             "default": false
         },
         "autopilot-deadend-check": {

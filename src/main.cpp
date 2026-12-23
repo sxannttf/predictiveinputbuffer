@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -42,7 +43,8 @@ struct Config {
     int spamInterval = 8;      // Wave spam guard: max ticks between "rapid" inputs
     int spamStreak = 3;        // Wave spam guard: rapid inputs in a row to bypass the buffer
     bool blockSubmit = true;   // don't submit completions of assisted attempts
-    bool smartLookahead = false; // buffer (experimental): veto delays that lead nowhere / sit near orbs, pads, portals
+    bool skipOnSpecial = true; // leave input untouched if simulated path hits an orb/pad/portal
+    bool smartLookahead = false; // buffer (experimental): veto Wave delays that lead to a dead end
     bool deadEndCheck = false;  // autopilot (experimental): reject plans that end in a dead end
     int apSwitches = 6;        // toggles allowed per autopilot plan
     int deepSwitches = 10;     // toggles allowed in the continuation search
@@ -144,6 +146,7 @@ void refreshConfig() {
     s_cfg.spamInterval = clampInt(mod->getSettingValue<int64_t>("spam-interval"), 1, 30);
     s_cfg.spamStreak = clampInt(mod->getSettingValue<int64_t>("spam-streak"), 2, 10);
     s_cfg.blockSubmit = mod->getSettingValue<bool>("block-submit");
+    s_cfg.skipOnSpecial = mod->getSettingValue<bool>("skip-on-special");
     s_cfg.smartLookahead = mod->getSettingValue<bool>("smart-lookahead");
     s_cfg.deadEndCheck = mod->getSettingValue<bool>("autopilot-deadend-check");
     s_cfg.scanMode = parseScanMode(mod->getSettingValue<std::string>("level-scan"));
@@ -211,19 +214,35 @@ bool isSpecialObjectType(E t) {
 #define IPB_SPECIAL(name) if constexpr (requires { E::name; }) { if (t == E::name) r = true; }
     IPB_SPECIAL(YellowJumpPad) IPB_SPECIAL(PinkJumpPad) IPB_SPECIAL(GravityPad)
     IPB_SPECIAL(RedJumpPad) IPB_SPECIAL(SpiderPad) IPB_SPECIAL(DropPad)
+    IPB_SPECIAL(YellowPad) IPB_SPECIAL(PinkPad) IPB_SPECIAL(RedPad)
     IPB_SPECIAL(YellowJumpRing) IPB_SPECIAL(PinkJumpRing) IPB_SPECIAL(GravityRing)
     IPB_SPECIAL(RedJumpRing) IPB_SPECIAL(GreenRing) IPB_SPECIAL(DashRing)
     IPB_SPECIAL(GravityDashRing) IPB_SPECIAL(CustomRing) IPB_SPECIAL(DropRing)
     IPB_SPECIAL(SpiderRing) IPB_SPECIAL(TeleportOrb)
+    IPB_SPECIAL(SpiderOrb) IPB_SPECIAL(PinkOrb) IPB_SPECIAL(RedOrb)
+    IPB_SPECIAL(GreenOrb) IPB_SPECIAL(DashOrb) IPB_SPECIAL(GravityDashOrb)
+    IPB_SPECIAL(DropOrb) IPB_SPECIAL(CustomOrb)
     IPB_SPECIAL(CubePortal) IPB_SPECIAL(ShipPortal) IPB_SPECIAL(BallPortal)
-    IPB_SPECIAL(UfoPortal) IPB_SPECIAL(WavePortal) IPB_SPECIAL(RobotPortal)
-    IPB_SPECIAL(SpiderPortal) IPB_SPECIAL(SwingPortal) IPB_SPECIAL(GravityPortal)
-    IPB_SPECIAL(NormalGravityPortal) IPB_SPECIAL(InverseGravityPortal)
-    IPB_SPECIAL(DualPortal) IPB_SPECIAL(SoloPortal) IPB_SPECIAL(MiniPortal)
-    IPB_SPECIAL(BigPortal) IPB_SPECIAL(SpeedPortal) IPB_SPECIAL(TeleportPortal)
+    IPB_SPECIAL(UfoPortal) IPB_SPECIAL(WavePortal) IPB_SPECIAL(DartPortal)
+    IPB_SPECIAL(RobotPortal) IPB_SPECIAL(SpiderPortal) IPB_SPECIAL(SwingPortal)
+    IPB_SPECIAL(GravityPortal) IPB_SPECIAL(NormalGravityPortal) IPB_SPECIAL(InverseGravityPortal)
+    IPB_SPECIAL(DualPortal) IPB_SPECIAL(SoloPortal)
+    IPB_SPECIAL(MiniPortal) IPB_SPECIAL(MiniSizePortal)
+    IPB_SPECIAL(BigPortal) IPB_SPECIAL(RegularSizePortal)
+    IPB_SPECIAL(SpeedPortal) IPB_SPECIAL(TeleportPortal)
     IPB_SPECIAL(MirrorPortal) IPB_SPECIAL(Portal)
 #undef IPB_SPECIAL
     return r;
+}
+
+template <class P, class O>
+bool objectsOverlap(P* p, O* o) {
+    if (!p || !o) return false;
+    if constexpr (requires { p->getObjectRect().intersectsRect(o->getObjectRect()); }) {
+        return p->getObjectRect().intersectsRect(o->getObjectRect());
+    } else {
+        return true;
+    }
 }
 
 bool overlayVisible(PlayLayer* layer) {
@@ -281,10 +300,14 @@ private:
     int  m_maxTicksNormal = 2;
     int  m_maxTicksWave = 2;
 
-    // Buffer state
-    int  m_waitTicks = -1;          // -1 = inactive, >= 0 = countdown ticks, -2 = queued opposite tick
-    bool m_bufferedPush = true;     // true = buffered PRESS, false = buffered RELEASE
-    bool m_queuedOpposite = false;  // true if user quickly released/re-pressed during wait
+    // Buffer state: FIFO of scheduled inputs preserving hold durations & rapid double-taps
+    struct PendingInput {
+        bool push = false;
+        int64_t fireTick = 0;
+        int64_t arrivedTick = 0;
+    };
+    std::deque<PendingInput> m_queue;
+    int64_t m_tick = 0;
     float m_frameDt = 0.25f;        // GD 240 TPS normalized dt is 0.25f
 
     // Streak-based Spam Guard state
@@ -329,16 +352,20 @@ private:
     }
 
     void resetCollisionLog(PlayerObject* self) {
-        self->m_collisionLogTop->removeAllObjects();
-        self->m_collisionLogBottom->removeAllObjects();
-        self->m_collisionLogLeft->removeAllObjects();
-        self->m_collisionLogRight->removeAllObjects();
+        if (!self) return;
+        if (self->m_collisionLogTop) self->m_collisionLogTop->removeAllObjects();
+        if (self->m_collisionLogBottom) self->m_collisionLogBottom->removeAllObjects();
+        if (self->m_collisionLogLeft) self->m_collisionLogLeft->removeAllObjects();
+        if (self->m_collisionLogRight) self->m_collisionLogRight->removeAllObjects();
     }
 
     // Matches Show Trajectory's exact attribute + hitbox size synchronization
     void syncSimPlayer(PlayerObject* sim, PlayerObject* real) {
         sim->setVisible(false);
         sim->copyAttributes(real);
+        if constexpr (requires { sim->setPosition(real->getPosition()); }) {
+            sim->setPosition(real->getPosition());
+        }
         sim->setScale(real->getScale());
         sim->setContentSize(real->getContentSize());
         sim->m_width = real->m_width;
@@ -362,7 +389,7 @@ public:
         PlayLayer* pl = PlayLayer::get();
         if (!pl) return;
 
-        quit();  // release anything left over from a previous PlayLayer
+        quit(false);  // release anything left over from a previous PlayLayer
         m_simPlayer1 = createTrajectoryPlayer();
         m_simPlayer2 = createTrajectoryPlayer();
         m_snap1 = createTrajectoryPlayer();
@@ -375,9 +402,8 @@ public:
     }
 
     void resetInput() {
-        m_waitTicks = -1;
-        m_bufferedPush = true;
-        m_queuedOpposite = false;
+        m_queue.clear();
+        m_tick = 0;
         m_physicalHolding = false;
         m_gameHolding = false;
         m_ticksSinceLastInput = 999;
@@ -394,27 +420,20 @@ public:
     bool hasRoute() const { return m_route.ready; }
     bool wasAssisted() const { return m_assisted; }
 
-    void quit() {
-        if (m_simPlayer1) {
-            m_simPlayer1->release();
-            m_simPlayer1 = nullptr;
-        }
-        if (m_simPlayer2) {
-            m_simPlayer2->release();
-            m_simPlayer2 = nullptr;
-        }
-        if (m_snap1) {
-            m_snap1->release();
-            m_snap1 = nullptr;
-        }
-        if (m_snap2) {
-            m_snap2->release();
-            m_snap2 = nullptr;
-        }
+    void quit(bool detachFromParent = true) {
+        auto dropPlayer = [detachFromParent](PlayerObject*& p) {
+            if (!p) return;
+            if (detachFromParent) p->removeFromParentAndCleanup(true);
+            p->release();
+            p = nullptr;
+        };
+        dropPlayer(m_simPlayer1);
+        dropPlayer(m_simPlayer2);
+        dropPlayer(m_snap1);
+        dropPlayer(m_snap2);
         m_simulating = false;
         m_firingBuffered = false;
-        m_waitTicks = -1;
-        m_queuedOpposite = false;
+        m_queue.clear();
         m_rapidInputStreak = 0;
         m_havePlan = false;
         m_apActive = false;
@@ -447,8 +466,7 @@ public:
         m_presetIndex = preset;
 
         // Deliver the pending physical state once before changing stages.
-        m_waitTicks = -1;
-        m_queuedOpposite = false;
+        m_queue.clear();
         if (auto layer = PlayLayer::get();
             layer && layer->m_player1 && !layer->m_player1->m_isDead &&
             m_gameHolding != m_physicalHolding) {
@@ -528,57 +546,91 @@ public:
         }
     }
 
-    int getSurvivalTicks(PlayLayer* pl, PlayerObject* realP1, PlayerObject* realP2, bool isDual, int delayFrames, bool actionPush, int maxTicks) {
-        if (!pl || !m_simPlayer1 || !realP1) return maxTicks;
-
+    // Advances snapshot state (m_snap1/2) one tick holding `hold`.
+    // Returns false if the player died during that pre-action tick.
+    bool stepSnapshotOneTick(PlayLayer* pl, bool dual2, bool hold) {
+        if (!pl || !m_simPlayer1 || !m_snap1) return false;
+        float const dt = getValidDt();
         m_simulating = true;
         m_simulationDead = false;
+        m_simUntrusted = false;
 
-        syncSimPlayer(m_simPlayer1, realP1);
-        if (isDual && m_simPlayer2 && realP2) {
-            syncSimPlayer(m_simPlayer2, realP2);
+        syncSimPlayer(m_simPlayer1, m_snap1);
+        if (dual2 && m_simPlayer2 && m_snap2) {
+            syncSimPlayer(m_simPlayer2, m_snap2);
         }
 
-        // Before delayFrames, maintain the pre-input button state
-        if (delayFrames > 0) {
-            if (!actionPush) {
-                m_simPlayer1->pushButton(PlayerButton::Jump);
-                if (isDual && m_simPlayer2) {
-                    m_simPlayer2->pushButton(PlayerButton::Jump);
-                }
-            } else {
-                m_simPlayer1->releaseButton(PlayerButton::Jump);
-                if (isDual && m_simPlayer2) {
-                    m_simPlayer2->releaseButton(PlayerButton::Jump);
-                }
-            }
+        if (hold) {
+            m_simPlayer1->pushButton(PlayerButton::Jump);
+            if (dual2 && m_simPlayer2) m_simPlayer2->pushButton(PlayerButton::Jump);
+        } else {
+            m_simPlayer1->releaseButton(PlayerButton::Jump);
+            if (dual2 && m_simPlayer2) m_simPlayer2->releaseButton(PlayerButton::Jump);
         }
 
-        float dt = getValidDt();
+        m_simPlayer1->update(dt);
+        m_simPlayer1->updateRotation(dt);
+        if (dual2 && m_simPlayer2) {
+            m_simPlayer2->update(dt);
+            m_simPlayer2->updateRotation(dt);
+        }
+
+        if (!m_simulationDead) {
+            resetCollisionLog(m_simPlayer1);
+            pl->checkCollisions(m_simPlayer1, dt, false);
+        }
+        if (!m_simulationDead && dual2 && m_simPlayer2) {
+            resetCollisionLog(m_simPlayer2);
+            pl->checkCollisions(m_simPlayer2, dt, false);
+        }
+
+        bool const alive = !m_simulationDead;
+        if (alive) {
+            syncSimPlayer(m_snap1, m_simPlayer1);
+            if (dual2 && m_simPlayer2 && m_snap2) syncSimPlayer(m_snap2, m_simPlayer2);
+        }
+        m_simulating = false;
+        return alive;
+    }
+
+    // Simulates `maxTicks` starting from `startP1/startP2` with `actionPush` applied at tick 0.
+    // For Cube/Ball/Spider, releases the simulated Jump once the player lands after being airborne
+    // so a phantom 2nd/3rd auto-jump doesn't invalidate a clean single jump.
+    int simulateFrom(PlayLayer* pl, PlayerObject* startP1, PlayerObject* startP2, bool isDual,
+                     bool actionPush, int maxTicks) {
+        if (!pl || !m_simPlayer1 || !startP1) return maxTicks;
+
+        bool const dual2 = isDual && m_simPlayer2 && startP2;
+        m_simulating = true;
+        m_simulationDead = false;
+        m_simUntrusted = false;
+
+        syncSimPlayer(m_simPlayer1, startP1);
+        if (dual2) syncSimPlayer(m_simPlayer2, startP2);
+
+        if (actionPush) {
+            m_simPlayer1->pushButton(PlayerButton::Jump);
+            if (dual2) m_simPlayer2->pushButton(PlayerButton::Jump);
+        } else {
+            m_simPlayer1->releaseButton(PlayerButton::Jump);
+            if (dual2) m_simPlayer2->releaseButton(PlayerButton::Jump);
+        }
+
+        float const dt = getValidDt();
+        bool const isContinuousMode = startP1->m_isDart || startP1->m_isBird || startP1->m_isSwing ||
+                                      (dual2 && (startP2->m_isDart || startP2->m_isBird || startP2->m_isSwing));
+        bool const isRobot = startP1->m_isRobot || (dual2 && startP2->m_isRobot);
+        bool const releaseOnLand = actionPush && !isContinuousMode && !isRobot;
+        bool releasedOnLand = false;
+
         int survived = 0;
-        bool isContinuousMode = realP1->m_isDart || realP1->m_isBird || realP1->m_isSwing ||
-                                (isDual && realP2 && (realP2->m_isDart || realP2->m_isBird || realP2->m_isSwing));
         int airborneTicks = 0;
         int safeLandedTicks = 0;
 
-        for (int i = 0; i < delayFrames + maxTicks; i++) {
-            if (i == delayFrames) {
-                if (actionPush) {
-                    m_simPlayer1->pushButton(PlayerButton::Jump);
-                    if (isDual && m_simPlayer2) {
-                        m_simPlayer2->pushButton(PlayerButton::Jump);
-                    }
-                } else {
-                    m_simPlayer1->releaseButton(PlayerButton::Jump);
-                    if (isDual && m_simPlayer2) {
-                        m_simPlayer2->releaseButton(PlayerButton::Jump);
-                    }
-                }
-            }
-
+        for (int i = 0; i < maxTicks; i++) {
             m_simPlayer1->update(dt);
             m_simPlayer1->updateRotation(dt);
-            if (isDual && m_simPlayer2) {
+            if (dual2) {
                 m_simPlayer2->update(dt);
                 m_simPlayer2->updateRotation(dt);
             }
@@ -588,26 +640,29 @@ public:
             pl->checkCollisions(m_simPlayer1, dt, false);
             if (m_simulationDead) break;
 
-            if (isDual && m_simPlayer2 && realP2) {
+            if (dual2) {
                 resetCollisionLog(m_simPlayer2);
                 pl->checkCollisions(m_simPlayer2, dt, false);
                 if (m_simulationDead) break;
             }
 
-            if (i >= delayFrames) {
-                survived++;
-                if (!isContinuousMode) {
-                    bool p1Grounded = m_simPlayer1->m_isOnGround;
-                    bool p2Grounded = (!isDual || !m_simPlayer2) ? true : m_simPlayer2->m_isOnGround;
-                    if (!p1Grounded || !p2Grounded) {
-                        airborneTicks++;
-                        safeLandedTicks = 0;
-                    } else if (airborneTicks >= 15) {
-                        safeLandedTicks++;
-                        if (safeLandedTicks >= 10) {
-                            survived = maxTicks;
-                            break;
-                        }
+            survived++;
+            if (!isContinuousMode) {
+                bool const p1Grounded = m_simPlayer1->m_isOnGround;
+                bool const p2Grounded = (!dual2) ? true : m_simPlayer2->m_isOnGround;
+                if (!p1Grounded || !p2Grounded) {
+                    airborneTicks++;
+                    safeLandedTicks = 0;
+                } else if (airborneTicks >= 15) {
+                    if (releaseOnLand && !releasedOnLand) {
+                        releasedOnLand = true;
+                        m_simPlayer1->releaseButton(PlayerButton::Jump);
+                        if (dual2) m_simPlayer2->releaseButton(PlayerButton::Jump);
+                    }
+                    safeLandedTicks++;
+                    if (safeLandedTicks >= 10) {
+                        survived = maxTicks;
+                        break;
                     }
                 }
             }
@@ -615,6 +670,52 @@ public:
 
         m_simulating = false;
         return survived;
+    }
+
+    int getSurvivalTicks(PlayLayer* pl, PlayerObject* realP1, PlayerObject* realP2, bool isDual, int delayFrames, bool actionPush, int maxTicks) {
+        if (!pl || !m_simPlayer1 || !realP1) return maxTicks;
+        if (delayFrames <= 0) {
+            return simulateFrom(pl, realP1, realP2, isDual, actionPush, maxTicks);
+        }
+
+        bool const dual2 = isDual && m_simPlayer2 && realP2;
+        if (m_snap1 && (!dual2 || m_snap2)) {
+            syncSimPlayer(m_snap1, realP1);
+            if (dual2) syncSimPlayer(m_snap2, realP2);
+            for (int d = 0; d < delayFrames; d++) {
+                if (!stepSnapshotOneTick(pl, dual2, !actionPush)) return 0;
+            }
+            return simulateFrom(pl, m_snap1, dual2 ? m_snap2 : nullptr, isDual, actionPush, maxTicks);
+        }
+
+        m_simulating = true;
+        m_simulationDead = false;
+        syncSimPlayer(m_simPlayer1, realP1);
+        if (dual2) syncSimPlayer(m_simPlayer2, realP2);
+        if (!actionPush) {
+            m_simPlayer1->pushButton(PlayerButton::Jump);
+            if (dual2) m_simPlayer2->pushButton(PlayerButton::Jump);
+        } else {
+            m_simPlayer1->releaseButton(PlayerButton::Jump);
+            if (dual2) m_simPlayer2->releaseButton(PlayerButton::Jump);
+        }
+        float const dt = getValidDt();
+        for (int i = 0; i < delayFrames; i++) {
+            m_simPlayer1->update(dt);
+            m_simPlayer1->updateRotation(dt);
+            if (dual2) { m_simPlayer2->update(dt); m_simPlayer2->updateRotation(dt); }
+            if (m_simulationDead) { m_simulating = false; return 0; }
+            resetCollisionLog(m_simPlayer1);
+            pl->checkCollisions(m_simPlayer1, dt, false);
+            if (m_simulationDead) { m_simulating = false; return 0; }
+            if (dual2) {
+                resetCollisionLog(m_simPlayer2);
+                pl->checkCollisions(m_simPlayer2, dt, false);
+                if (m_simulationDead) { m_simulating = false; return 0; }
+            }
+        }
+        m_simulating = false;
+        return simulateFrom(pl, m_simPlayer1, dual2 ? m_simPlayer2 : nullptr, isDual, actionPush, maxTicks);
     }
 
     // ------------------------------------------------------------------------
@@ -1136,33 +1237,78 @@ public:
 
     // Returns how many ticks to delay this input (0 = let it through untouched).
     //
-    // CLASSIC (default): the original rule. If the input as it is would die inside the
-    // window, look for the earliest delay (up to the stage limit) that survives it.
-    // SMART (setting, experimental): the same candidate, but it is vetoed when the
-    // delayed path has no way out, or when an orb/pad/portal is near.
+    // Uses snapshot stepping (m_snap1/2) so testing delays 1..32 never re-simulates
+    // the pre-action prefix 32 times, and stops early if holding the pre-action state
+    // itself dies before the click fires.
     int decideDelay(PlayLayer* pl, PlayerObject* p1, PlayerObject* p2, bool isDual, bool push,
                     bool isWave, bool isMiniWave, int maxDelay, int& ticksFrame0, std::string& note) {
-        int const horizon = isMiniWave ? 50 : (isWave ? 65 : 160);
-        m_simUntrusted = false;
+        if (maxDelay <= 0) return 0;
+        bool const isFlyTap = !isWave && (p1->m_isBird || p1->m_isSwing ||
+                                          (isDual && p2 && (p2->m_isBird || p2->m_isSwing)));
+        int const baseHorizon = isMiniWave ? 50 : (isWave ? 65 : (isFlyTap ? 90 : 140));
 
-        // 1. Immediate input, held until the end of the window.
-        ticksFrame0 = getSurvivalTicks(pl, p1, p2, isDual, 0, push, horizon);
-        if (ticksFrame0 >= horizon) return 0;
+        // 1. Immediate input, simulated over the base horizon.
+        ticksFrame0 = simulateFrom(pl, p1, p2, isDual, push, baseHorizon);
+        bool const d0Untrusted = m_simUntrusted;
+        if (ticksFrame0 >= baseHorizon) return 0;
+        if (s_cfg.skipOnSpecial && d0Untrusted) {
+            note = "orb/pad/portal hit: input untouched";
+            return 0;
+        }
 
-        // 2. Earliest delay that clears it.
+        // 2. Advance pre-action state one tick at a time and test the action from each tick.
+        bool const dual2 = isDual && m_simPlayer2 && m_snap2 && p2;
+        bool const useSnap = m_snap1 && (!isDual || dual2);
+        if (useSnap) {
+            syncSimPlayer(m_snap1, p1);
+            if (dual2) syncSimPlayer(m_snap2, p2);
+        }
+
         int found = 0;
         int bestTicks = ticksFrame0;
+        bool prefixUntrusted = false;
         auto const scanStart = std::chrono::steady_clock::now();
-        constexpr int64_t kScanBudgetUs = 4000;  // big stages (32 ticks) can mean ~5000 simulated ticks
+        int64_t const scanBudgetUs = maxDelay >= 16 ? 8000 : 4000;
+
         for (int d = 1; d <= maxDelay; d++) {
-            if (d > 1 && usSince(scanStart) > kScanBudgetUs) break;
-            int const ticks = getSurvivalTicks(pl, p1, p2, isDual, d, push, horizon);
+            if (d > 1 && usSince(scanStart) > scanBudgetUs) break;
+
+            // In Wave, ensure enough post-delay horizon to prove a real clear for large delays (16-32).
+            int evalHz = baseHorizon;
             if (isWave) {
-                // Delaying a turn inside a flat corridor naturally adds ~(2 * delay) ticks against
-                // the opposite wall; require clearly more than that, so we only buffer when the
-                // delayed trajectory really clears a spike, sawblade or corner.
-                int const minClearedGain = (d * 2) + 10;
-                if (ticks >= horizon && (ticks - ticksFrame0) >= (d * 2) + 6) {
+                int const want = ticksFrame0 + d + 16;
+                int const cap = baseHorizon + 32;
+                if (want > evalHz) evalHz = want;
+                if (evalHz > cap) evalHz = cap;
+            }
+
+            int ticks = 0;
+            bool candUntrusted = false;
+            if (useSnap) {
+                bool const prefixAlive = stepSnapshotOneTick(pl, dual2, !push);
+                if (m_simUntrusted) prefixUntrusted = true;
+                if (!prefixAlive) break;  // pre-action already dies by tick d: larger delays also die
+                if (s_cfg.skipOnSpecial && prefixUntrusted) {
+                    if (!found) note = "orb/pad/portal hit: input untouched";
+                    break;
+                }
+                ticks = simulateFrom(pl, m_snap1, dual2 ? m_snap2 : nullptr, isDual, push, evalHz);
+                candUntrusted = m_simUntrusted;
+            } else {
+                ticks = getSurvivalTicks(pl, p1, p2, isDual, d, push, evalHz);
+                candUntrusted = m_simUntrusted;
+            }
+
+            if (s_cfg.skipOnSpecial && candUntrusted) continue;
+
+            if (isWave) {
+                // getSurvivalTicks/simulateFrom counts POST-delay ticks only.
+                // Delaying a turn inside a flat corridor naturally adds ~(1 * delay) post-delay ticks;
+                // require clearly more than that (d + 8 full / d + 12 partial) so we only buffer when
+                // the delayed trajectory actually clears a spike, sawblade, or corner — including 16-32 tick clears.
+                int const minFullGain = d + 8;
+                int const minClearedGain = d + 12;
+                if (ticks >= evalHz && (ticks - ticksFrame0) >= minFullGain) {
                     found = d;
                     bestTicks = ticks;
                     break;
@@ -1170,10 +1316,9 @@ public:
                 if (ticks >= ticksFrame0 + minClearedGain && ticks > bestTicks + 2) {
                     found = d;
                     bestTicks = ticks;
-                    if (ticks >= horizon) break;
+                    if (ticks >= evalHz) break;
                 }
-            } else if (ticks >= horizon) {
-                // Outside Wave only a delay that survives the WHOLE window counts.
+            } else if (ticks >= evalHz) {
                 found = d;
                 bestTicks = ticks;
                 break;
@@ -1181,18 +1326,12 @@ public:
         }
         if (!found) return 0;
 
-        // 3. Smart veto (off by default).
-        if (s_cfg.smartLookahead) {
-            if (m_simUntrusted) {
-                note = "orb/pad/portal near: input untouched";
+        // 3. Optional experimental Wave dead-end check (off by default).
+        if (s_cfg.smartLookahead && isWave) {
+            auto plan = planFrom(pl, p1, p2, isDual, !push, {found}, baseHorizon);
+            if (!hasWayOut(plan, baseHorizon)) {
+                note = "no way out after the delay: input untouched";
                 return 0;
-            }
-            if (isWave) {
-                auto plan = planFrom(pl, p1, p2, isDual, !push, {found}, horizon);
-                if (!hasWayOut(plan, horizon)) {
-                    note = "no way out after the delay: input untouched";
-                    return 0;
-                }
             }
         }
         return found;
@@ -1212,7 +1351,7 @@ public:
         // Keep Player 2 synced with Player 1 in 1-player Dual mode
         if (!isPlayer1) {
             if (isDual && !isTwoPlayerControl) {
-                if (m_waitTicks >= 0 || m_waitTicks == -2) return false;
+                if (!m_queue.empty()) return false;
                 if (apApplicable(pl) && (s_cfg.apMode == ApMode::Full || m_apOverriding)) return false;
             }
             return true;
@@ -1226,8 +1365,7 @@ public:
 
         // Wave autopilot owns the input while it is active.
         if (apApplicable(pl)) {
-            m_waitTicks = -1;
-            m_queuedOpposite = false;
+            m_queue.clear();
             if (s_cfg.apMode == ApMode::Full || m_apOverriding) return false;  // swallowed
             m_gameHolding = push;  // Rescue, not overriding: zero-latency pass-through
             return true;
@@ -1244,45 +1382,46 @@ public:
         bool const routeOn = !isDual && s_cfg.routeAssistBuffer && m_route.ready && p1->m_isDart &&
                              routeLookup(p1, routeIdxNow);
 
-
         // 1. NEVER touch Ship mode (or Dual with Ship)
         if (p1->m_isShip || (isDual && p2 && p2->m_isShip)) {
-            m_waitTicks = -1;
-            m_queuedOpposite = false;
+            m_queue.clear();
             m_gameHolding = push;
             return true;
         }
 
-        // 2. If an input is currently waiting in the buffer and the user quickly releases
-        // (or re-presses) 1-2 ticks later, queue it for the next tick so fast taps are never eaten
-        if (m_waitTicks >= 0) {
-            // Inputs that arrive while one is being held back still count for the
-            // spam guard. Otherwise a long buffer (16/32 ticks) swallows a whole
-            // burst of taps and never steps aside.
+        // 2. If inputs are already waiting in the buffer, queue follow-up edges while
+        // preserving hold duration in Wave/Robot (instead of flattening taps to 1 tick).
+        if (!m_queue.empty()) {
             bool const rapid = m_ticksSinceLastInput < s_cfg.spamInterval;
             m_rapidInputStreak = rapid ? m_rapidInputStreak + 1 : 0;
             m_ticksSinceLastInput = 0;
             bool const waveNow = p1->m_isDart || (isDual && p2 && p2->m_isDart);
-            if (waveNow && !routeOn && m_rapidInputStreak >= s_cfg.spamStreak) {
-                // Spam: stop holding input back. This input carries the real mouse
-                // state, which supersedes the one that was waiting.
-                m_waitTicks = -1;
-                m_queuedOpposite = false;
+            bool const holdMatters = waveNow || p1->m_isRobot || (isDual && p2 && p2->m_isRobot);
+            if ((waveNow && !routeOn && m_rapidInputStreak >= s_cfg.spamStreak) || m_queue.size() >= 4) {
+                // Spam or burst overflow: stop holding input back and pass the real mouse state.
+                m_queue.clear();
                 m_gameHolding = push;
                 return true;
             }
-            m_queuedOpposite = (push != m_bufferedPush);
+            PendingInput const& prev = m_queue.back();
+            if (prev.push != push) {
+                int64_t gap = 1;
+                if (holdMatters) {
+                    gap = m_tick - prev.arrivedTick;
+                    if (gap < 1) gap = 1;
+                }
+                int64_t fire = prev.fireTick + gap;
+                int64_t const maxCap = m_tick + (waveNow ? m_maxTicksWave : m_maxTicksNormal) + 16;
+                if (fire > maxCap) fire = maxCap;
+                if (fire <= prev.fireTick) fire = prev.fireTick + 1;
+                m_queue.push_back({push, fire, m_tick});
+            }
             return false;
         }
 
-        // If a queued opposite action is due to fire on the next tick (m_waitTicks == -2)
-        // and the user clicks again, fire the pending opposite action first
-        if (m_waitTicks == -2) {
-            m_waitTicks = -1;
-            m_queuedOpposite = false;
-            if (m_gameHolding != !m_bufferedPush) {
-                m_SimFireButton(pl, !m_bufferedPush);
-            }
+        // Ignore redundant same-state inputs (e.g. pressing Mouse + Space/Up at the same time)
+        if (push == m_gameHolding) {
+            return true;
         }
 
         bool isWave = p1->m_isDart || (isDual && p2 && p2->m_isDart);
@@ -1290,8 +1429,6 @@ public:
                           (isDual && p2 && p2->m_isDart && p2->m_vehicleSize < 1.0f);
 
         // 3. STREAK-BASED WAVE SPAM GUARD:
-        // Only bypasses if you perform 3+ rapid inputs in a row (< 8 ticks apart).
-        // Single micro-clicks and normal Wave turns around spikes/sawblades stay 100% active!
         if (m_ticksSinceLastInput < s_cfg.spamInterval) {
             m_rapidInputStreak++;
         } else {
@@ -1312,9 +1449,7 @@ public:
             return true;
         }
 
-        m_queuedOpposite = false;
         char const* act = push ? "PRESS" : "RELEASE";
-
         int const maxDelay = isWave ? m_maxTicksWave : m_maxTicksNormal;
 
         // With a scanned route the buffer knows where the path toggles: line the click up with it.
@@ -1328,8 +1463,7 @@ public:
                 m_assisted = true;
                 log::info("[InputBuffer] ROUTE +{} ticks ({:.2f} frames @ 60fps) {} [Limit: {}]", rd, rd / 4.0f, act, maxDelay);
                 setOverlayText(pl, fmt::format("Input Buffer Debug\nROUTE +{} ticks | {}", rd, act));
-                m_bufferedPush = push;
-                m_waitTicks = rd;
+                m_queue.push_back({push, m_tick + rd, m_tick});
                 return false;
             }
         }
@@ -1345,8 +1479,7 @@ public:
             auto message = fmt::format("Input Buffer Debug\nSAVED +{} ticks | {}\nImmediate input survived {} ticks | Limit: {}",
                 bestDelay, act, ticksFrame0, maxDelay);
             setOverlayText(pl, message);
-            m_bufferedPush = push;
-            m_waitTicks = bestDelay;
+            m_queue.push_back({push, m_tick + bestDelay, m_tick});
             return false;
         }
 
@@ -1381,35 +1514,28 @@ public:
         }
 
         if (player->m_isShip || (pl->m_gameState.m_isDualMode && pl->m_player2 && pl->m_player2->m_isShip)) {
-            m_waitTicks = -1;
-            m_queuedOpposite = false;
+            m_queue.clear();
             if (m_gameHolding != m_physicalHolding) {
                 m_SimFireButton(pl, m_physicalHolding);
             }
+            m_tick++;
             return;
         }
 
-        if (m_waitTicks == 0) {
-            m_SimFireButton(pl, m_bufferedPush);
-            if (m_queuedOpposite) {
-                m_waitTicks = -2;
-                m_queuedOpposite = false;
-            } else {
-                m_waitTicks = -1;
+        if (!m_queue.empty()) {
+            if (m_queue.front().fireTick <= m_tick) {
+                bool const nextPush = m_queue.front().push;
+                m_queue.pop_front();
+                m_SimFireButton(pl, nextPush);
             }
-        } else if (m_waitTicks > 0) {
-            m_waitTicks--;
-        } else if (m_waitTicks == -2) {
-            m_SimFireButton(pl, !m_bufferedPush);
-            m_queuedOpposite = false;
-            m_waitTicks = -1;
-        } else if (m_waitTicks == -1) {
+        } else {
             // FAILSAFE: When no buffer is active, guarantee the game's hold state
             // matches your actual physical mouse button so Wave/Mini Wave can NEVER stay stuck holding!
             if (m_gameHolding != m_physicalHolding) {
                 m_SimFireButton(pl, m_physicalHolding);
             }
         }
+        m_tick++;
     }
 
     void m_SimFireButton(PlayLayer* pl, bool push) {
@@ -1459,6 +1585,7 @@ $on_mod(Loaded) {
     watchSetting<int64_t>("spam-interval");
     watchSetting<int64_t>("spam-streak");
     watchSetting<bool>("block-submit");
+    watchSetting<bool>("skip-on-special");
     watchSetting<bool>("smart-lookahead");
     watchSetting<bool>("autopilot-deadend-check");
     watchSetting<std::string>("level-scan");
@@ -1527,15 +1654,15 @@ class $modify(BufPlayLayer, PlayLayer) {
     }
 
     void onQuit() {
+        s_sim.quit(true);
         PlayLayer::onQuit();
-        s_sim.quit();
     }
 };
 
 class $modify(BufEditorLayer, LevelEditorLayer) {
     bool init(GJGameLevel* level, bool unk) {
         bool res = LevelEditorLayer::init(level, unk);
-        s_sim.quit();
+        s_sim.quit(false);
         return res;
     }
 };
@@ -1645,7 +1772,9 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
                 for (size_t i = 0; i < n; i++) {
                     GameObject* obj = (*vec)[i];
                     if (!obj) continue;
-                    if (isSpecialObjectType(obj->m_objectType)) s_sim.markUntrusted();
+                    if (isSpecialObjectType(obj->m_objectType) && objectsOverlap(player, obj)) {
+                        s_sim.markUntrusted();
+                    }
                     if (obj->m_objectType == GameObjectType::Solid ||
                         obj->m_objectType == GameObjectType::Hazard ||
                         obj->m_objectType == GameObjectType::AnimatedHazard ||
