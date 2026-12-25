@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <deque>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "planner.hpp"
@@ -44,6 +45,7 @@ struct Config {
     int spamStreak = 3;        // Wave spam guard: rapid inputs in a row to bypass the buffer
     bool blockSubmit = true;   // don't submit completions of assisted attempts
     bool skipOnSpecial = true; // leave input untouched if simulated path hits an orb/pad/portal
+    bool fastResponse = false; // experimental: tighter budget & early-fail for lower click latency
     bool smartLookahead = false; // buffer (experimental): veto Wave delays that lead to a dead end
     bool deadEndCheck = false;  // autopilot (experimental): reject plans that end in a dead end
     int apSwitches = 6;        // toggles allowed per autopilot plan
@@ -147,6 +149,7 @@ void refreshConfig() {
     s_cfg.spamStreak = clampInt(mod->getSettingValue<int64_t>("spam-streak"), 2, 10);
     s_cfg.blockSubmit = mod->getSettingValue<bool>("block-submit");
     s_cfg.skipOnSpecial = mod->getSettingValue<bool>("skip-on-special");
+    s_cfg.fastResponse = mod->getSettingValue<bool>("fast-response");
     s_cfg.smartLookahead = mod->getSettingValue<bool>("smart-lookahead");
     s_cfg.deadEndCheck = mod->getSettingValue<bool>("autopilot-deadend-check");
     s_cfg.scanMode = parseScanMode(mod->getSettingValue<std::string>("level-scan"));
@@ -245,6 +248,22 @@ bool objectsOverlap(P* p, O* o) {
     }
 }
 
+template <class P, class O>
+bool objectsNear(P* p, O* o, float pad) {
+    if (!p || !o) return false;
+    float const dx = p->getPositionX() - o->getPositionX();
+    float const dy = p->getPositionY() - o->getPositionY();
+    return (dx >= -pad && dx <= pad && dy >= -pad && dy <= pad);
+}
+
+bool isCollidableObjectType(GameObjectType t) {
+    return t == GameObjectType::Solid ||
+           t == GameObjectType::Hazard ||
+           t == GameObjectType::AnimatedHazard ||
+           t == GameObjectType::CollisionObject ||
+           t == GameObjectType::Slope;
+}
+
 bool overlayVisible(PlayLayer* layer) {
     if (!layer || !layer->m_uiLayer) return false;
     auto node = layer->m_uiLayer->getChildByID(DebugLabelID);
@@ -313,6 +332,18 @@ private:
     // Streak-based Spam Guard state
     int  m_ticksSinceLastInput = 999;
     int  m_rapidInputStreak = 0;
+    int64_t m_spamCooldownUntil = -1;  // short cooldown after flushing queued spam so it doesn't re-buffer immediately
+
+    // Active moving-object tracker (SDK-independent: detects position deltas across real ticks)
+    struct TrackedObj {
+        float x = 0.f;
+        float y = 0.f;
+        int64_t lastSeenTick = -1000;
+        int64_t lastMovedTick = -1000;
+    };
+    std::unordered_map<GameObject*, TrackedObj> m_objTrack;
+    int64_t m_lastAnyMovedTick = -1000;  // fast guard: skips hash lookups in static sections
+    int m_hotkeyDiv = 0;                 // throttle Win32 hotkey polling to ~30 Hz
 
     // Wave autopilot state
     ipb::Plan m_plan;
@@ -397,6 +428,7 @@ public:
         m_simulating = false;
         m_firingBuffered = false;
         m_assisted = false;
+        m_objTrack.reserve(256);
         clearRoute();
         resetInput();
     }
@@ -408,6 +440,9 @@ public:
         m_gameHolding = false;
         m_ticksSinceLastInput = 999;
         m_rapidInputStreak = 0;
+        m_spamCooldownUntil = -1;
+        m_objTrack.clear();
+        m_lastAnyMovedTick = -1000;
         m_havePlan = false;
         m_planAge = 0;
         m_apActive = false;
@@ -419,6 +454,56 @@ public:
     void markObjectsSeen(int n) { m_scanObjSeen += n; m_layerObjSeen += n; }
     bool hasRoute() const { return m_route.ready; }
     bool wasAssisted() const { return m_assisted; }
+    bool isEnabled() const { return m_enabled; }
+
+    // Records real-tick positions of nearby collidable objects so moving blocks/spikes/saws
+    // can be detected without guessing internal GameObject field names.
+    void trackRealObjects(std::vector<GameObject*>* vec, int objectsCount) {
+        if (!m_enabled || !vec || objectsCount <= 0) return;
+        size_t n = static_cast<size_t>(objectsCount);
+        if (n > vec->size()) n = vec->size();
+        for (size_t i = 0; i < n; i++) {
+            GameObject* obj = (*vec)[i];
+            if (!obj || !isCollidableObjectType(obj->m_objectType)) continue;
+            float const x = obj->getPositionX();
+            float const y = obj->getPositionY();
+            auto it = m_objTrack.find(obj);
+            if (it == m_objTrack.end()) {
+                m_objTrack.emplace(obj, TrackedObj{x, y, m_tick, -1000});
+                continue;
+            }
+            TrackedObj& t = it->second;
+            if (t.lastSeenTick == m_tick) continue;
+            int64_t const dtTicks = m_tick - t.lastSeenTick;
+            if (dtTicks > 0 && dtTicks <= 6) {
+                float const dx = std::fabs(x - t.x);
+                float const dy = std::fabs(y - t.y);
+                if (dx > 0.02f || dy > 0.02f) {
+                    t.lastMovedTick = m_tick;
+                    m_lastAnyMovedTick = m_tick;
+                }
+            }
+            t.x = x;
+            t.y = y;
+            t.lastSeenTick = m_tick;
+        }
+        if (m_objTrack.size() > 1024) {
+            for (auto it = m_objTrack.begin(); it != m_objTrack.end(); ) {
+                if (m_tick - it->second.lastSeenTick > 60) it = m_objTrack.erase(it);
+                else ++it;
+            }
+        }
+    }
+
+    bool isObjMoving(GameObject* obj) const {
+        int64_t const anyAge = m_tick - m_lastAnyMovedTick;
+        if (anyAge < 0 || anyAge > 12) return false;
+        if (!obj || m_objTrack.empty()) return false;
+        auto it = m_objTrack.find(obj);
+        if (it == m_objTrack.end()) return false;
+        int64_t const age = m_tick - it->second.lastMovedTick;
+        return age >= 0 && age <= 12;
+    }
 
     void quit(bool detachFromParent = true) {
         auto dropPlayer = [detachFromParent](PlayerObject*& p) {
@@ -435,6 +520,9 @@ public:
         m_firingBuffered = false;
         m_queue.clear();
         m_rapidInputStreak = 0;
+        m_spamCooldownUntil = -1;
+        m_objTrack.clear();
+        m_lastAnyMovedTick = -1000;
         m_havePlan = false;
         m_apActive = false;
         m_apOverriding = false;
@@ -467,6 +555,9 @@ public:
 
         // Deliver the pending physical state once before changing stages.
         m_queue.clear();
+        m_spamCooldownUntil = -1;
+        m_objTrack.clear();
+        m_lastAnyMovedTick = -1000;
         if (auto layer = PlayLayer::get();
             layer && layer->m_player1 && !layer->m_player1->m_isDead &&
             m_gameHolding != m_physicalHolding) {
@@ -597,7 +688,7 @@ public:
     // For Cube/Ball/Spider, releases the simulated Jump once the player lands after being airborne
     // so a phantom 2nd/3rd auto-jump doesn't invalidate a clean single jump.
     int simulateFrom(PlayLayer* pl, PlayerObject* startP1, PlayerObject* startP2, bool isDual,
-                     bool actionPush, int maxTicks) {
+                     bool actionPush, int maxTicks, bool stopOnUntrusted = false) {
         if (!pl || !m_simPlayer1 || !startP1) return maxTicks;
 
         bool const dual2 = isDual && m_simPlayer2 && startP2;
@@ -645,6 +736,7 @@ public:
                 pl->checkCollisions(m_simPlayer2, dt, false);
                 if (m_simulationDead) break;
             }
+            if (stopOnUntrusted && m_simUntrusted) break;
 
             survived++;
             if (!isContinuousMode) {
@@ -931,9 +1023,22 @@ public:
         m_route = std::move(route);
         m_routeLevelId = levelId;
         m_routeOnPrev = false;
-        log::info("[InputBuffer] Level scan done in {:.1f} s: {} ticks ({}). Route active.",
-                  usSince(t0) / 1e6, m_route.act.size(), outcome);
-        setOverlayText(pl, fmt::format("Level scan done: {} ticks ({})", m_route.act.size(), outcome));
+        int switches = 0;
+        int microTaps = 0;
+        int runLen = 1;
+        for (size_t i = 1; i < m_route.act.size(); ++i) {
+            if (m_route.act[i] != m_route.act[i - 1]) {
+                switches++;
+                if (runLen < 6) microTaps++;
+                runLen = 1;
+            } else {
+                runLen++;
+            }
+        }
+        log::info("[InputBuffer] Level scan done in {:.1f} s: {} ticks, {} toggles, {} micro-taps ({}). Route active.",
+                  usSince(t0) / 1e6, m_route.act.size(), switches, microTaps, outcome);
+        setOverlayText(pl, fmt::format("Level scan done: {} ticks | {} toggles ({})",
+                                       m_route.act.size(), switches, outcome));
     }
 
     // Is the real player on the route? If so, which tick of it?
@@ -1213,6 +1318,7 @@ public:
     // has focus, and fires once per key press (edge detection on the down state).
     void pollHotkeys() {
 #ifdef GEODE_IS_WINDOWS
+        if ((m_hotkeyDiv++ & 7) != 0) return;  // ~30 Hz instead of 240 Hz (8x fewer Win32 syscalls)
         bool focused = false;
         if (HWND fg = GetForegroundWindow()) {
             DWORD pid = 0;
@@ -1248,13 +1354,13 @@ public:
         int const baseHorizon = isMiniWave ? 50 : (isWave ? 65 : (isFlyTap ? 90 : 140));
 
         // 1. Immediate input, simulated over the base horizon.
-        ticksFrame0 = simulateFrom(pl, p1, p2, isDual, push, baseHorizon);
+        ticksFrame0 = simulateFrom(pl, p1, p2, isDual, push, baseHorizon, s_cfg.skipOnSpecial);
         bool const d0Untrusted = m_simUntrusted;
-        if (ticksFrame0 >= baseHorizon) return 0;
         if (s_cfg.skipOnSpecial && d0Untrusted) {
             note = "orb/pad/portal hit: input untouched";
             return 0;
         }
+        if (ticksFrame0 >= baseHorizon) return 0;
 
         // 2. Advance pre-action state one tick at a time and test the action from each tick.
         bool const dual2 = isDual && m_simPlayer2 && m_snap2 && p2;
@@ -1268,9 +1374,14 @@ public:
         int bestTicks = ticksFrame0;
         bool prefixUntrusted = false;
         auto const scanStart = std::chrono::steady_clock::now();
-        int64_t const scanBudgetUs = maxDelay >= 16 ? 8000 : 4000;
+        int64_t const scanBudgetUs = s_cfg.fastResponse ? 1500 : (maxDelay >= 16 ? 8000 : 4000);
+        int scanLimit = maxDelay;
+        if (s_cfg.fastResponse) {
+            if (isWave && ticksFrame0 >= 30 && scanLimit > 12) scanLimit = 12;
+            else if (!isWave && ticksFrame0 >= (isFlyTap ? 50 : 70) && scanLimit > 8) scanLimit = 8;
+        }
 
-        for (int d = 1; d <= maxDelay; d++) {
+        for (int d = 1; d <= scanLimit; d++) {
             if (d > 1 && usSince(scanStart) > scanBudgetUs) break;
 
             // In Wave, ensure enough post-delay horizon to prove a real clear for large delays (16-32).
@@ -1292,7 +1403,7 @@ public:
                     if (!found) note = "orb/pad/portal hit: input untouched";
                     break;
                 }
-                ticks = simulateFrom(pl, m_snap1, dual2 ? m_snap2 : nullptr, isDual, push, evalHz);
+                ticks = simulateFrom(pl, m_snap1, dual2 ? m_snap2 : nullptr, isDual, push, evalHz, s_cfg.skipOnSpecial);
                 candUntrusted = m_simUntrusted;
             } else {
                 ticks = getSurvivalTicks(pl, p1, p2, isDual, d, push, evalHz);
@@ -1304,19 +1415,20 @@ public:
             if (isWave) {
                 // getSurvivalTicks/simulateFrom counts POST-delay ticks only.
                 // Delaying a turn inside a flat corridor naturally adds ~(1 * delay) post-delay ticks;
-                // require clearly more than that (d + 8 full / d + 12 partial) so we only buffer when
-                // the delayed trajectory actually clears a spike, sawblade, or corner — including 16-32 tick clears.
+                // require clearly more than that. For larger delays (d > 8), require surviving the
+                // ENTIRE evalHz window so we never delay 16-32 ticks straight into a known dead end.
                 int const minFullGain = d + 8;
-                int const minClearedGain = d + 12;
                 if (ticks >= evalHz && (ticks - ticksFrame0) >= minFullGain) {
                     found = d;
                     bestTicks = ticks;
                     break;
                 }
-                if (ticks >= ticksFrame0 + minClearedGain && ticks > bestTicks + 2) {
-                    found = d;
-                    bestTicks = ticks;
-                    if (ticks >= evalHz) break;
+                if (d <= 8) {
+                    int const minClearedGain = d + 18;
+                    if (ticks >= 40 && ticks >= ticksFrame0 + minClearedGain && ticks > bestTicks + 2) {
+                        found = d;
+                        bestTicks = ticks;
+                    }
                 }
             } else if (ticks >= evalHz) {
                 found = d;
@@ -1389,17 +1501,22 @@ public:
             return true;
         }
 
-        // 2. If inputs are already waiting in the buffer, queue follow-up edges while
-        // preserving hold duration in Wave/Robot (instead of flattening taps to 1 tick).
+        // 2. If inputs are already waiting in the buffer, queue ONE matching follow-up edge
+        // to preserve hold duration in Wave/Robot. If a 3rd edge arrives before the first
+        // delayed input fires (or spam streak hits), flush straight to raw input with a short
+        // cooldown so rapid/uneven spam can NEVER stay permanently stuck behind the mouse.
         if (!m_queue.empty()) {
             bool const rapid = m_ticksSinceLastInput < s_cfg.spamInterval;
             m_rapidInputStreak = rapid ? m_rapidInputStreak + 1 : 0;
             m_ticksSinceLastInput = 0;
             bool const waveNow = p1->m_isDart || (isDual && p2 && p2->m_isDart);
+            bool const spamMode = waveNow || p1->m_isBird || p1->m_isSwing ||
+                                  (isDual && p2 && (p2->m_isBird || p2->m_isSwing));
             bool const holdMatters = waveNow || p1->m_isRobot || (isDual && p2 && p2->m_isRobot);
-            if ((waveNow && !routeOn && m_rapidInputStreak >= s_cfg.spamStreak) || m_queue.size() >= 4) {
-                // Spam or burst overflow: stop holding input back and pass the real mouse state.
+            bool const spamTriggered = spamMode && !routeOn && m_rapidInputStreak >= s_cfg.spamStreak;
+            if (spamTriggered || m_queue.size() >= 2) {
                 m_queue.clear();
+                m_spamCooldownUntil = m_tick + 20;
                 m_gameHolding = push;
                 return true;
             }
@@ -1427,8 +1544,10 @@ public:
         bool isWave = p1->m_isDart || (isDual && p2 && p2->m_isDart);
         bool isMiniWave = (p1->m_isDart && p1->m_vehicleSize < 1.0f) ||
                           (isDual && p2 && p2->m_isDart && p2->m_vehicleSize < 1.0f);
+        bool isSpamMode = isWave || p1->m_isBird || p1->m_isSwing ||
+                          (isDual && p2 && (p2->m_isBird || p2->m_isSwing));
 
-        // 3. STREAK-BASED WAVE SPAM GUARD:
+        // 3. STREAK-BASED SPAM GUARD (Wave, UFO, Swing) + post-flush cooldown:
         if (m_ticksSinceLastInput < s_cfg.spamInterval) {
             m_rapidInputStreak++;
         } else {
@@ -1436,7 +1555,7 @@ public:
         }
         m_ticksSinceLastInput = 0;
 
-        if (isWave && !routeOn && m_rapidInputStreak >= s_cfg.spamStreak) {
+        if (!routeOn && ((isSpamMode && m_rapidInputStreak >= s_cfg.spamStreak) || m_tick < m_spamCooldownUntil)) {
             m_gameHolding = push;
             return true;
         }
@@ -1586,6 +1705,7 @@ $on_mod(Loaded) {
     watchSetting<int64_t>("spam-streak");
     watchSetting<bool>("block-submit");
     watchSetting<bool>("skip-on-special");
+    watchSetting<bool>("fast-response");
     watchSetting<bool>("smart-lookahead");
     watchSetting<bool>("autopilot-deadend-check");
     watchSetting<std::string>("level-scan");
@@ -1772,14 +1892,14 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
                 for (size_t i = 0; i < n; i++) {
                     GameObject* obj = (*vec)[i];
                     if (!obj) continue;
-                    if (isSpecialObjectType(obj->m_objectType) && objectsOverlap(player, obj)) {
+                    if (isSpecialObjectType(obj->m_objectType) &&
+                        (objectsOverlap(player, obj) || objectsNear(player, obj, 22.f))) {
                         s_sim.markUntrusted();
                     }
-                    if (obj->m_objectType == GameObjectType::Solid ||
-                        obj->m_objectType == GameObjectType::Hazard ||
-                        obj->m_objectType == GameObjectType::AnimatedHazard ||
-                        obj->m_objectType == GameObjectType::CollisionObject ||
-                        obj->m_objectType == GameObjectType::Slope) {
+                    if (isCollidableObjectType(obj->m_objectType)) {
+                        if (s_sim.isObjMoving(obj) && objectsNear(player, obj, 45.f)) {
+                            s_sim.markUntrusted();
+                        }
                         extra.push_back(obj);
                     }
                 }
@@ -1787,6 +1907,9 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
             s_sim.markObjectsSeen(static_cast<int>(extra.size()));
             GJBaseGameLayer::collisionCheckObjects(player, &extra, static_cast<int>(extra.size()), dt);
             return;
+        }
+        if (PlayLayer::get() && s_sim.isEnabled()) {
+            s_sim.trackRealObjects(vec, objectsCount);
         }
         GJBaseGameLayer::collisionCheckObjects(player, vec, objectsCount, dt);
     }

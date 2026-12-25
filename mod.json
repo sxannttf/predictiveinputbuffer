@@ -101,9 +101,15 @@
         },
         "skip-on-special": {
             "type": "bool",
-            "name": "Skip Buffer on Orbs / Pads / Portals",
-            "description": "On (recommended) = if the simulated path touches an orb, pad, or portal (which the simulation cannot reproduce), leave your input untouched instead of delaying it blindly.",
+            "name": "Skip Buffer on Orbs / Pads / Portals / Moving",
+            "description": "On (recommended) = if the simulated path hits an orb, pad, portal, or actively moving obstacle (which the simulation cannot reproduce), leave your input untouched instead of delaying it blindly.",
             "default": true
+        },
+        "fast-response": {
+            "type": "bool",
+            "name": "Fast Response Mode (experimental)",
+            "description": "Lowers click latency when no save is found: tighter 1.5 ms search budget (vs 4-8 ms) and stops searching early when danger is still far away. Slight chance of missing very late edge-case saves on 16/32 stages.",
+            "default": false
         },
         "smart-lookahead": {
             "type": "bool",
