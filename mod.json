@@ -99,10 +99,16 @@
             "min": 2,
             "max": 10
         },
+        "simulate-portals": {
+            "type": "bool",
+            "name": "Simulate Portals & Speeds (experimental)",
+            "description": "Applies speed (0.5x-4x), gravity, mini/normal size, and gamemode portals to the hidden simulation player only (never touches the real player, camera, or audio). Orbs, pads, dual/mirror/teleport portals are still skipped.",
+            "default": true
+        },
         "skip-on-special": {
             "type": "bool",
-            "name": "Skip Buffer on Orbs / Pads / Portals / Moving",
-            "description": "On (recommended) = if the simulated path hits an orb, pad, portal, or actively moving obstacle (which the simulation cannot reproduce), leave your input untouched instead of delaying it blindly.",
+            "name": "Skip Buffer on Orbs / Pads / Moving",
+            "description": "On (recommended) = if the simulated path hits an orb, pad, dual/mirror/teleport portal, or actively moving obstacle (which the simulation cannot reproduce), leave your input untouched instead of delaying it blindly.",
             "default": true
         },
         "fast-response": {

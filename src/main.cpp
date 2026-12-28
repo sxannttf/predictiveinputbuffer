@@ -44,6 +44,7 @@ struct Config {
     int spamInterval = 8;      // Wave spam guard: max ticks between "rapid" inputs
     int spamStreak = 3;        // Wave spam guard: rapid inputs in a row to bypass the buffer
     bool blockSubmit = true;   // don't submit completions of assisted attempts
+    bool simulatePortals = true; // apply speed/gravity/size/mode portals to the hidden sim player
     bool skipOnSpecial = true; // leave input untouched if simulated path hits an orb/pad/portal
     bool fastResponse = false; // experimental: tighter budget & early-fail for lower click latency
     bool smartLookahead = false; // buffer (experimental): veto Wave delays that lead to a dead end
@@ -148,6 +149,7 @@ void refreshConfig() {
     s_cfg.spamInterval = clampInt(mod->getSettingValue<int64_t>("spam-interval"), 1, 30);
     s_cfg.spamStreak = clampInt(mod->getSettingValue<int64_t>("spam-streak"), 2, 10);
     s_cfg.blockSubmit = mod->getSettingValue<bool>("block-submit");
+    s_cfg.simulatePortals = mod->getSettingValue<bool>("simulate-portals");
     s_cfg.skipOnSpecial = mod->getSettingValue<bool>("skip-on-special");
     s_cfg.fastResponse = mod->getSettingValue<bool>("fast-response");
     s_cfg.smartLookahead = mod->getSettingValue<bool>("smart-lookahead");
@@ -238,14 +240,13 @@ bool isSpecialObjectType(E t) {
     return r;
 }
 
-template <class P, class O>
-bool objectsOverlap(P* p, O* o) {
-    if (!p || !o) return false;
-    if constexpr (requires { p->getObjectRect().intersectsRect(o->getObjectRect()); }) {
-        return p->getObjectRect().intersectsRect(o->getObjectRect());
-    } else {
-        return true;
+template <class O>
+bool isObjectDisabled(O* obj) {
+    if (!obj) return true;
+    if constexpr (requires { obj->m_isGroupDisabled; }) {
+        if (obj->m_isGroupDisabled) return true;
     }
+    return false;
 }
 
 template <class P, class O>
@@ -256,12 +257,146 @@ bool objectsNear(P* p, O* o, float pad) {
     return (dx >= -pad && dx <= pad && dy >= -pad && dy <= pad);
 }
 
+// Live AABB overlap check between the simulated player and a GameObject.
+// Computes the player rect directly from position/size fields instead of calling
+// p->getObjectRect(), because PlayerObject hides GameObject::getObjectRect()
+// with a 2-arg overload in Geode/GD 2.2 bindings (which previously made `requires`
+// fail and fall through to `return true;`).
+template <class P, class O>
+bool objectsOverlap(P* p, O* o, float extraPad = 0.f) {
+    if (!p || !o) return false;
+    float const px = p->getPositionX();
+    float const py = p->getPositionY();
+    float const scale = p->m_vehicleSize > 0.1f ? p->m_vehicleSize : 1.f;
+    float const halfW = (p->m_width > 1.f ? p->m_width : 30.f * scale) * 0.5f;
+    float const halfH = (p->m_height > 1.f ? p->m_height : 30.f * scale) * 0.5f;
+    if constexpr (requires { o->getObjectRect().origin.x; o->getObjectRect().size.width; }) {
+        auto const r = o->getObjectRect();
+        if (r.size.width > 0.f && r.size.height > 0.f) {
+            float const rMinX = r.origin.x - extraPad;
+            float const rMaxX = r.origin.x + r.size.width + extraPad;
+            float const rMinY = r.origin.y - extraPad;
+            float const rMaxY = r.origin.y + r.size.height + extraPad;
+            return (px + halfW >= rMinX && px - halfW <= rMaxX &&
+                    py + halfH >= rMinY && py - halfH <= rMaxY);
+        }
+    }
+    return objectsNear(p, o, 18.f + extraPad);
+}
+
 bool isCollidableObjectType(GameObjectType t) {
     return t == GameObjectType::Solid ||
            t == GameObjectType::Hazard ||
            t == GameObjectType::AnimatedHazard ||
            t == GameObjectType::CollisionObject ||
            t == GameObjectType::Slope;
+}
+
+template <class O>
+float speedPortalValue(O* obj) {
+    if (!obj) return 0.f;
+    if constexpr (requires { obj->m_objectID; }) {
+        switch (obj->m_objectID) {
+            case 200: return 0.7f;   // 0.5x slow
+            case 201: return 0.9f;   // 1x normal
+            case 202: return 1.1f;   // 2x fast
+            case 203: return 1.3f;   // 3x faster
+            case 1334: return 1.6f;  // 4x fastest
+            default: break;
+        }
+    }
+    return 0.f;
+}
+
+enum class SimPortalKind {
+    None = 0,
+    NormalGravity,
+    InverseGravity,
+    FlipGravity,
+    MiniSize,
+    NormalSize,
+    ModeCube,
+    ModeShip,
+    ModeBall,
+    ModeUfo,
+    ModeWave,
+    ModeRobot,
+    ModeSpider,
+    ModeSwing,
+    Speed,
+};
+
+template <class E>
+SimPortalKind portalKindOfType(E t) {
+#define IPB_PK(name, kind) if constexpr (requires { E::name; }) { if (t == E::name) return SimPortalKind::kind; }
+    IPB_PK(NormalGravityPortal, NormalGravity)
+    IPB_PK(InverseGravityPortal, InverseGravity)
+    IPB_PK(GravityPortal, FlipGravity)
+    IPB_PK(MiniPortal, MiniSize)
+    IPB_PK(MiniSizePortal, MiniSize)
+    IPB_PK(BigPortal, NormalSize)
+    IPB_PK(RegularSizePortal, NormalSize)
+    IPB_PK(CubePortal, ModeCube)
+    IPB_PK(ShipPortal, ModeShip)
+    IPB_PK(BallPortal, ModeBall)
+    IPB_PK(UfoPortal, ModeUfo)
+    IPB_PK(WavePortal, ModeWave)
+    IPB_PK(DartPortal, ModeWave)
+    IPB_PK(RobotPortal, ModeRobot)
+    IPB_PK(SpiderPortal, ModeSpider)
+    IPB_PK(SwingPortal, ModeSwing)
+    IPB_PK(SpeedPortal, Speed)
+#undef IPB_PK
+    return SimPortalKind::None;
+}
+
+template <class O>
+SimPortalKind classifyPortal(O* obj, float& outSpeed) {
+    outSpeed = speedPortalValue(obj);
+    if (outSpeed > 0.f) return SimPortalKind::Speed;
+    if (!obj) return SimPortalKind::None;
+    return portalKindOfType(obj->m_objectType);
+}
+
+template <class P>
+void setSimGamemode(P* sim, SimPortalKind kind) {
+    sim->m_isShip = false;
+    if constexpr (requires { sim->m_isBall; }) sim->m_isBall = false;
+    sim->m_isBird = false;
+    sim->m_isDart = false;
+    sim->m_isRobot = false;
+    if constexpr (requires { sim->m_isSpider; }) sim->m_isSpider = false;
+    sim->m_isSwing = false;
+
+    switch (kind) {
+        case SimPortalKind::ModeShip:   sim->m_isShip = true; break;
+        case SimPortalKind::ModeBall:   if constexpr (requires { sim->m_isBall; }) sim->m_isBall = true; break;
+        case SimPortalKind::ModeUfo:    sim->m_isBird = true; break;
+        case SimPortalKind::ModeWave:   sim->m_isDart = true; break;
+        case SimPortalKind::ModeRobot:  sim->m_isRobot = true; break;
+        case SimPortalKind::ModeSpider: if constexpr (requires { sim->m_isSpider; }) sim->m_isSpider = true; break;
+        case SimPortalKind::ModeSwing:  sim->m_isSwing = true; break;
+        case SimPortalKind::ModeCube:
+        default: break;
+    }
+}
+
+template <class P>
+void simSetGravity(P* sim, bool upsideDown) {
+    if constexpr (requires { sim->flipGravity(upsideDown, true); }) {
+        sim->flipGravity(upsideDown, true);
+    } else {
+        sim->m_isUpsideDown = upsideDown;
+    }
+}
+
+template <class P>
+void simSetMini(P* sim, bool mini) {
+    float const sz = mini ? 0.6f : 1.0f;
+    sim->m_vehicleSize = sz;
+    sim->setScale(sz);
+    sim->m_width = mini ? 18.f : 30.f;
+    sim->m_height = mini ? 18.f : 30.f;
 }
 
 bool overlayVisible(PlayLayer* layer) {
@@ -345,6 +480,15 @@ private:
     int64_t m_lastAnyMovedTick = -1000;  // fast guard: skips hash lookups in static sections
     int m_hotkeyDiv = 0;                 // throttle Win32 hotkey polling to ~30 Hz
 
+    // Portals already applied on the current simulated path (prevents green flip portals from double-flipping)
+    struct VisitedPortal {
+        PlayerObject* player = nullptr;
+        GameObject* obj = nullptr;
+    };
+    std::vector<VisitedPortal> m_simVisitedPortals;
+    std::vector<VisitedPortal> m_prefixVisitedPortals;
+    bool m_simAllowTogglePortal = true;  // false inside BeamScan (no per-slot history)
+
     // Wave autopilot state
     ipb::Plan m_plan;
     bool m_havePlan = false;
@@ -355,6 +499,7 @@ private:
     bool m_f6Down = false;
     bool m_f7Down = false;
     bool m_simUntrusted = false;   // an orb/pad/portal showed up inside a simulated path
+    int  m_simUntrustedTick = -1;  // first simulated tick where m_simUntrusted became true
 
     // Level route (scan)
     ipb::Route m_route;
@@ -406,6 +551,14 @@ private:
         sim->m_isUpsideDown = real->m_isUpsideDown;
         sim->m_vehicleSize = real->m_vehicleSize;
         sim->m_playerSpeed = real->m_playerSpeed;
+        sim->m_isShip = real->m_isShip;
+        if constexpr (requires { sim->m_isBall; }) sim->m_isBall = real->m_isBall;
+        sim->m_isBird = real->m_isBird;
+        sim->m_isDart = real->m_isDart;
+        sim->m_isRobot = real->m_isRobot;
+        if constexpr (requires { sim->m_isSpider; }) sim->m_isSpider = real->m_isSpider;
+        sim->m_isSwing = real->m_isSwing;
+        if constexpr (requires { sim->m_yVelocity; }) sim->m_yVelocity = real->m_yVelocity;
     }
 
     float getValidDt() const {
@@ -429,6 +582,8 @@ public:
         m_firingBuffered = false;
         m_assisted = false;
         m_objTrack.reserve(256);
+        m_simVisitedPortals.reserve(16);
+        m_prefixVisitedPortals.reserve(16);
         clearRoute();
         resetInput();
     }
@@ -443,6 +598,8 @@ public:
         m_spamCooldownUntil = -1;
         m_objTrack.clear();
         m_lastAnyMovedTick = -1000;
+        m_simVisitedPortals.clear();
+        m_prefixVisitedPortals.clear();
         m_havePlan = false;
         m_planAge = 0;
         m_apActive = false;
@@ -505,6 +662,121 @@ public:
         return age >= 0 && age <= 12;
     }
 
+    bool hasVisitedPortal(PlayerObject* sim, GameObject* obj) const {
+        for (auto const& vp : m_simVisitedPortals) {
+            if (vp.player == sim && vp.obj == obj) return true;
+        }
+        return false;
+    }
+
+    // Safely applies speed, gravity, size, and gamemode portals to the hidden sim player ONLY.
+    // Returns true if the portal was handled (so collisionCheckObjects won't mark untrusted).
+    bool tryApplySimPortal(PlayerObject* sim, GameObject* obj, SimPortalKind kind, float speedVal) {
+        if (!m_simulating || !obj || (sim != m_simPlayer1 && sim != m_simPlayer2)) return false;
+
+        switch (kind) {
+            case SimPortalKind::Speed:
+                if (speedVal <= 0.f) return false;  // unknown speed portal ID
+                if (std::fabs(sim->m_playerSpeed - speedVal) > 0.001f) {
+                    sim->m_playerSpeed = speedVal;
+                }
+                return true;
+
+            case SimPortalKind::NormalGravity:
+                if (sim->m_isUpsideDown) simSetGravity(sim, false);
+                return true;
+
+            case SimPortalKind::InverseGravity:
+                if (!sim->m_isUpsideDown) simSetGravity(sim, true);
+                return true;
+
+            case SimPortalKind::FlipGravity:
+                if (!m_simAllowTogglePortal) return false;
+                if (!hasVisitedPortal(sim, obj)) {
+                    m_simVisitedPortals.push_back({sim, obj});
+                    simSetGravity(sim, !sim->m_isUpsideDown);
+                }
+                return true;
+
+            case SimPortalKind::MiniSize:
+                if (sim->m_vehicleSize >= 0.9f) simSetMini(sim, true);
+                return true;
+
+            case SimPortalKind::NormalSize:
+                if (sim->m_vehicleSize < 0.9f) simSetMini(sim, false);
+                return true;
+
+            case SimPortalKind::ModeCube:
+                if (m_scanning) return false;
+                if (!hasVisitedPortal(sim, obj)) {
+                    m_simVisitedPortals.push_back({sim, obj});
+                    setSimGamemode(sim, SimPortalKind::ModeCube);
+                }
+                return true;
+
+            case SimPortalKind::ModeWave:
+                if (!sim->m_isDart) {
+                    setSimGamemode(sim, SimPortalKind::ModeWave);
+                }
+                return true;
+
+            case SimPortalKind::ModeShip:
+                if (m_scanning) return false;
+                if (!sim->m_isShip) {
+                    setSimGamemode(sim, SimPortalKind::ModeShip);
+                }
+                return true;
+
+            case SimPortalKind::ModeBall:
+                if (m_scanning) return false;
+                if constexpr (requires { sim->m_isBall; }) {
+                    if (!hasVisitedPortal(sim, obj)) {
+                        m_simVisitedPortals.push_back({sim, obj});
+                        setSimGamemode(sim, SimPortalKind::ModeBall);
+                    }
+                    return true;
+                } else {
+                    return false;
+                }
+
+            case SimPortalKind::ModeUfo:
+                if (m_scanning) return false;
+                if (!sim->m_isBird) {
+                    setSimGamemode(sim, SimPortalKind::ModeUfo);
+                }
+                return true;
+
+            case SimPortalKind::ModeRobot:
+                if (m_scanning) return false;
+                if (!sim->m_isRobot) {
+                    setSimGamemode(sim, SimPortalKind::ModeRobot);
+                }
+                return true;
+
+            case SimPortalKind::ModeSpider:
+                if (m_scanning) return false;
+                if constexpr (requires { sim->m_isSpider; }) {
+                    if (!hasVisitedPortal(sim, obj)) {
+                        m_simVisitedPortals.push_back({sim, obj});
+                        setSimGamemode(sim, SimPortalKind::ModeSpider);
+                    }
+                    return true;
+                } else {
+                    return false;
+                }
+
+            case SimPortalKind::ModeSwing:
+                if (m_scanning) return false;
+                if (!sim->m_isSwing) {
+                    setSimGamemode(sim, SimPortalKind::ModeSwing);
+                }
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
     void quit(bool detachFromParent = true) {
         auto dropPlayer = [detachFromParent](PlayerObject*& p) {
             if (!p) return;
@@ -523,6 +795,8 @@ public:
         m_spamCooldownUntil = -1;
         m_objTrack.clear();
         m_lastAnyMovedTick = -1000;
+        m_simVisitedPortals.clear();
+        m_prefixVisitedPortals.clear();
         m_havePlan = false;
         m_apActive = false;
         m_apOverriding = false;
@@ -558,6 +832,8 @@ public:
         m_spamCooldownUntil = -1;
         m_objTrack.clear();
         m_lastAnyMovedTick = -1000;
+        m_simVisitedPortals.clear();
+        m_prefixVisitedPortals.clear();
         if (auto layer = PlayLayer::get();
             layer && layer->m_player1 && !layer->m_player1->m_isDead &&
             m_gameHolding != m_physicalHolding) {
@@ -645,6 +921,9 @@ public:
         m_simulating = true;
         m_simulationDead = false;
         m_simUntrusted = false;
+        m_simUntrustedTick = -1;
+        m_simAllowTogglePortal = true;
+        m_simVisitedPortals = m_prefixVisitedPortals;
 
         syncSimPlayer(m_simPlayer1, m_snap1);
         if (dual2 && m_simPlayer2 && m_snap2) {
@@ -677,6 +956,7 @@ public:
 
         bool const alive = !m_simulationDead;
         if (alive) {
+            m_prefixVisitedPortals = m_simVisitedPortals;
             syncSimPlayer(m_snap1, m_simPlayer1);
             if (dual2 && m_simPlayer2 && m_snap2) syncSimPlayer(m_snap2, m_simPlayer2);
         }
@@ -688,13 +968,21 @@ public:
     // For Cube/Ball/Spider, releases the simulated Jump once the player lands after being airborne
     // so a phantom 2nd/3rd auto-jump doesn't invalidate a clean single jump.
     int simulateFrom(PlayLayer* pl, PlayerObject* startP1, PlayerObject* startP2, bool isDual,
-                     bool actionPush, int maxTicks, bool stopOnUntrusted = false) {
+                     bool actionPush, int maxTicks, bool stopOnUntrusted = false,
+                     bool usePrefixPortals = false) {
         if (!pl || !m_simPlayer1 || !startP1) return maxTicks;
 
         bool const dual2 = isDual && m_simPlayer2 && startP2;
         m_simulating = true;
         m_simulationDead = false;
         m_simUntrusted = false;
+        m_simUntrustedTick = -1;
+        m_simAllowTogglePortal = true;
+        if (usePrefixPortals) {
+            m_simVisitedPortals = m_prefixVisitedPortals;
+        } else {
+            m_simVisitedPortals.clear();
+        }
 
         syncSimPlayer(m_simPlayer1, startP1);
         if (dual2) syncSimPlayer(m_simPlayer2, startP2);
@@ -736,6 +1024,9 @@ public:
                 pl->checkCollisions(m_simPlayer2, dt, false);
                 if (m_simulationDead) break;
             }
+            if (m_simUntrusted && m_simUntrustedTick < 0) {
+                m_simUntrustedTick = survived;
+            }
             if (stopOnUntrusted && m_simUntrusted) break;
 
             survived++;
@@ -772,16 +1063,20 @@ public:
 
         bool const dual2 = isDual && m_simPlayer2 && realP2;
         if (m_snap1 && (!dual2 || m_snap2)) {
+            m_prefixVisitedPortals.clear();
             syncSimPlayer(m_snap1, realP1);
             if (dual2) syncSimPlayer(m_snap2, realP2);
             for (int d = 0; d < delayFrames; d++) {
                 if (!stepSnapshotOneTick(pl, dual2, !actionPush)) return 0;
             }
-            return simulateFrom(pl, m_snap1, dual2 ? m_snap2 : nullptr, isDual, actionPush, maxTicks);
+            return simulateFrom(pl, m_snap1, dual2 ? m_snap2 : nullptr, isDual, actionPush, maxTicks, false, true);
         }
 
         m_simulating = true;
         m_simulationDead = false;
+        m_simUntrustedTick = -1;
+        m_simAllowTogglePortal = true;
+        m_simVisitedPortals.clear();
         syncSimPlayer(m_simPlayer1, realP1);
         if (dual2) syncSimPlayer(m_simPlayer2, realP2);
         if (!actionPush) {
@@ -806,8 +1101,9 @@ public:
                 if (m_simulationDead) { m_simulating = false; return 0; }
             }
         }
+        m_prefixVisitedPortals = m_simVisitedPortals;
         m_simulating = false;
-        return simulateFrom(pl, m_simPlayer1, dual2 ? m_simPlayer2 : nullptr, isDual, actionPush, maxTicks);
+        return simulateFrom(pl, m_simPlayer1, dual2 ? m_simPlayer2 : nullptr, isDual, actionPush, maxTicks, false, true);
     }
 
     // ------------------------------------------------------------------------
@@ -864,6 +1160,9 @@ public:
             s->m_simulating = true;
             s->m_simulationDead = false;
             s->m_simUntrusted = false;
+            s->m_simUntrustedTick = -1;
+            s->m_simAllowTogglePortal = false;
+            s->m_simVisitedPortals.clear();
             s->syncSimPlayer(sim, slots[src]);
             // Applied every tick on purpose: the state is reloaded from a snapshot each time,
             // so this guarantees the simulated hold state is the one being searched.
@@ -1107,6 +1406,9 @@ public:
 
         m_simulating = true;
         m_simulationDead = false;
+        m_simUntrustedTick = -1;
+        m_simAllowTogglePortal = true;
+        m_simVisitedPortals.clear();
 
         bool const dual2 = isDual && m_simPlayer2 && realP2;
         syncSimPlayer(m_simPlayer1, realP1);
@@ -1351,21 +1653,21 @@ public:
         if (maxDelay <= 0) return 0;
         bool const isFlyTap = !isWave && (p1->m_isBird || p1->m_isSwing ||
                                           (isDual && p2 && (p2->m_isBird || p2->m_isSwing)));
-        int const baseHorizon = isMiniWave ? 50 : (isWave ? 65 : (isFlyTap ? 90 : 140));
+        int const baseHorizon = isMiniWave ? 50 : (isWave ? 65 : (isFlyTap ? 85 : 130));
 
         // 1. Immediate input, simulated over the base horizon.
-        ticksFrame0 = simulateFrom(pl, p1, p2, isDual, push, baseHorizon, s_cfg.skipOnSpecial);
-        bool const d0Untrusted = m_simUntrusted;
-        if (s_cfg.skipOnSpecial && d0Untrusted) {
-            note = "orb/pad/portal hit: input untouched";
+        ticksFrame0 = simulateFrom(pl, p1, p2, isDual, push, baseHorizon, false);
+        if (ticksFrame0 >= baseHorizon) return 0;
+        if (s_cfg.skipOnSpecial && m_simUntrustedTick >= 0 && m_simUntrustedTick <= ticksFrame0) {
+            note = "orb/pad/moving hit: input untouched";
             return 0;
         }
-        if (ticksFrame0 >= baseHorizon) return 0;
 
         // 2. Advance pre-action state one tick at a time and test the action from each tick.
         bool const dual2 = isDual && m_simPlayer2 && m_snap2 && p2;
         bool const useSnap = m_snap1 && (!isDual || dual2);
         if (useSnap) {
+            m_prefixVisitedPortals.clear();
             syncSimPlayer(m_snap1, p1);
             if (dual2) syncSimPlayer(m_snap2, p2);
         }
@@ -1387,9 +1689,9 @@ public:
             // In Wave, ensure enough post-delay horizon to prove a real clear for large delays (16-32).
             int evalHz = baseHorizon;
             if (isWave) {
-                int const want = ticksFrame0 + d + 16;
+                int const need = ticksFrame0 + d + 8;
                 int const cap = baseHorizon + 32;
-                if (want > evalHz) evalHz = want;
+                if (need > evalHz) evalHz = need;
                 if (evalHz > cap) evalHz = cap;
             }
 
@@ -1400,40 +1702,42 @@ public:
                 if (m_simUntrusted) prefixUntrusted = true;
                 if (!prefixAlive) break;  // pre-action already dies by tick d: larger delays also die
                 if (s_cfg.skipOnSpecial && prefixUntrusted) {
-                    if (!found) note = "orb/pad/portal hit: input untouched";
+                    if (!found) note = "orb/pad/moving hit: input untouched";
                     break;
                 }
-                ticks = simulateFrom(pl, m_snap1, dual2 ? m_snap2 : nullptr, isDual, push, evalHz, s_cfg.skipOnSpecial);
+                ticks = simulateFrom(pl, m_snap1, dual2 ? m_snap2 : nullptr, isDual, push, evalHz, s_cfg.skipOnSpecial, true);
                 candUntrusted = m_simUntrusted;
             } else {
                 ticks = getSurvivalTicks(pl, p1, p2, isDual, d, push, evalHz);
                 candUntrusted = m_simUntrusted;
             }
 
-            if (s_cfg.skipOnSpecial && candUntrusted) continue;
+            if (s_cfg.skipOnSpecial && candUntrusted) {
+                int const minAdvance = isWave ? (d + 8) : 14;
+                if (ticks <= ticksFrame0 + minAdvance) continue;
+            }
 
             if (isWave) {
                 // getSurvivalTicks/simulateFrom counts POST-delay ticks only.
                 // Delaying a turn inside a flat corridor naturally adds ~(1 * delay) post-delay ticks;
-                // require clearly more than that. For larger delays (d > 8), require surviving the
-                // ENTIRE evalHz window so we never delay 16-32 ticks straight into a known dead end.
-                int const minFullGain = d + 8;
-                if (ticks >= evalHz && (ticks - ticksFrame0) >= minFullGain) {
+                // require clearly more than that. Allow safe corridor partial clears for all delays
+                // (including 16 and 32) when the path clearly outlasts the immediate hit.
+                if (ticks >= evalHz && (ticks - ticksFrame0) >= d + 8) {
                     found = d;
                     bestTicks = ticks;
                     break;
                 }
-                if (d <= 8) {
-                    int const minClearedGain = d + 18;
-                    if (ticks >= 40 && ticks >= ticksFrame0 + minClearedGain && ticks > bestTicks + 2) {
-                        found = d;
-                        bestTicks = ticks;
-                    }
+                if (ticks >= 28 && ticks >= ticksFrame0 + d + 12 && ticks > bestTicks + 2) {
+                    found = d;
+                    bestTicks = ticks;
                 }
             } else if (ticks >= evalHz) {
                 found = d;
                 bestTicks = ticks;
                 break;
+            } else if (ticks >= 45 && ticks >= ticksFrame0 + 20 && ticks > bestTicks + 8) {
+                found = d;
+                bestTicks = ticks;
             }
         }
         if (!found) return 0;
@@ -1506,7 +1810,8 @@ public:
         // delayed input fires (or spam streak hits), flush straight to raw input with a short
         // cooldown so rapid/uneven spam can NEVER stay permanently stuck behind the mouse.
         if (!m_queue.empty()) {
-            bool const rapid = m_ticksSinceLastInput < s_cfg.spamInterval;
+            int const sinceLast = m_ticksSinceLastInput;
+            bool const rapid = sinceLast < s_cfg.spamInterval;
             m_rapidInputStreak = rapid ? m_rapidInputStreak + 1 : 0;
             m_ticksSinceLastInput = 0;
             bool const waveNow = p1->m_isDart || (isDual && p2 && p2->m_isDart);
@@ -1514,9 +1819,10 @@ public:
                                   (isDual && p2 && (p2->m_isBird || p2->m_isSwing));
             bool const holdMatters = waveNow || p1->m_isRobot || (isDual && p2 && p2->m_isRobot);
             bool const spamTriggered = spamMode && !routeOn && m_rapidInputStreak >= s_cfg.spamStreak;
-            if (spamTriggered || m_queue.size() >= 2) {
+            if (spamTriggered || m_queue.size() >= 4 ||
+                (m_queue.size() >= 2 && sinceLast < s_cfg.spamInterval + 4)) {
                 m_queue.clear();
-                m_spamCooldownUntil = m_tick + 20;
+                m_spamCooldownUntil = m_tick + 10;
                 m_gameHolding = push;
                 return true;
             }
@@ -1537,7 +1843,7 @@ public:
         }
 
         // Ignore redundant same-state inputs (e.g. pressing Mouse + Space/Up at the same time)
-        if (push == m_gameHolding) {
+        if (push == m_gameHolding && m_ticksSinceLastInput < 4) {
             return true;
         }
 
@@ -1704,6 +2010,7 @@ $on_mod(Loaded) {
     watchSetting<int64_t>("spam-interval");
     watchSetting<int64_t>("spam-streak");
     watchSetting<bool>("block-submit");
+    watchSetting<bool>("simulate-portals");
     watchSetting<bool>("skip-on-special");
     watchSetting<bool>("fast-response");
     watchSetting<bool>("smart-lookahead");
@@ -1891,13 +2198,25 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
                 if (n > vec->size()) n = vec->size();
                 for (size_t i = 0; i < n; i++) {
                     GameObject* obj = (*vec)[i];
-                    if (!obj) continue;
+                    if (!obj || isObjectDisabled(obj)) continue;
+                    if (s_cfg.simulatePortals) {
+                        float speedVal = 0.f;
+                        SimPortalKind const pk = classifyPortal(obj, speedVal);
+                        if (pk != SimPortalKind::None) {
+                            if (objectsOverlap(player, obj, 0.f)) {
+                                if (!s_sim.tryApplySimPortal(player, obj, pk, speedVal)) {
+                                    s_sim.markUntrusted();
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     if (isSpecialObjectType(obj->m_objectType) &&
-                        (objectsOverlap(player, obj) || objectsNear(player, obj, 22.f))) {
+                        objectsOverlap(player, obj, 4.f)) {
                         s_sim.markUntrusted();
                     }
                     if (isCollidableObjectType(obj->m_objectType)) {
-                        if (s_sim.isObjMoving(obj) && objectsNear(player, obj, 45.f)) {
+                        if (s_sim.isObjMoving(obj) && objectsOverlap(player, obj, 16.f)) {
                             s_sim.markUntrusted();
                         }
                         extra.push_back(obj);
